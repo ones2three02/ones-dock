@@ -93,3 +93,19 @@ jobs:
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\ScriptRegression.ps1
           if ($LASTEXITCODE -ne 0) { throw "ScriptRegression failed ($LASTEXITCODE)" }
+
+      - name: Upload LucDock.exe build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LucDock-Windows-x64
+          path: |
+            LucDock.exe
+            ApplyPatch.ps1
+            PortableSetup.ps1
+            PortableRestore.ps1
+            build.ps1
+            icons/
+            一键打补丁更新.bat
+            在新电脑一键安装.bat
+            在新电脑一键卸载还原.bat
+          retention-days: 30

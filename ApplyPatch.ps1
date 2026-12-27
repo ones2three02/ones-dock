@@ -321,7 +321,7 @@ try {
     $allowedRootFiles = @(
         "lucdock.exe", "lucdock.cs", "controlpopups.cs", "widgetswindow.cs", "settingswindow.cs",
         "desktopshelfwindow.cs", "nativetraybridge.cs", "lyricsengine.cs", "localization.cs",
-        "visualizerwindow.cs", "spotlightwindow.cs", "lucdock.csproj",
+        "visualizerwindow.cs", "spotlightwindow.cs", "dwmglass.cs", "lucdock.csproj",
         "portablesetup.ps1", "portablerestore.ps1", "applypatch.ps1", "build.ps1",
         "readme.md", "license", "patch_manifest.json",
         "一键打补丁更新.bat", "在新电脑一键卸载还原.bat", "在新电脑一键安装.bat"

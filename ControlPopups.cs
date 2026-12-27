@@ -1130,74 +1130,78 @@ namespace LucDockApp
             Color surfTop, surfBot, rimTop, rimBot, outerLine, mainCol, subCol;
             if (isDark)
             {
-                surfTop = Color.FromArgb(242, 34, 38, 46);
-                surfBot = Color.FromArgb(244, 26, 30, 38);
-                rimTop = Color.FromArgb(62, 255, 255, 255);
-                rimBot = Color.FromArgb(26, 255, 255, 255);
-                outerLine = Color.FromArgb(90, 0, 0, 0);
-                mainCol = Color.FromRgb(243, 246, 250);
-                subCol = Color.FromRgb(166, 176, 192);
+                // macOS Sequoia / Sonoma dark frosted glass (sits over live DWM Acrylic backdrop)
+                surfTop = Color.FromArgb(148, 30, 34, 42);
+                surfBot = Color.FromArgb(134, 20, 23, 30);
+                rimTop = Color.FromArgb(72, 255, 255, 255);
+                rimBot = Color.FromArgb(24, 255, 255, 255);
+                outerLine = Color.FromArgb(110, 0, 0, 0);
+                mainCol = Color.FromRgb(245, 248, 252);
+                subCol = Color.FromRgb(176, 186, 204);
             }
             else if (isPeach)
             {
-                surfTop = Color.FromArgb(245, 255, 248, 244);
-                surfBot = Color.FromArgb(243, 255, 238, 230);
-                rimTop = Color.FromArgb(248, 255, 255, 255);
-                rimBot = Color.FromArgb(152, 254, 215, 199);
-                outerLine = Color.FromArgb(38, 124, 45, 18);
-                mainCol = Color.FromRgb(30, 24, 24);
-                subCol = Color.FromRgb(110, 80, 74);
+                surfTop = Color.FromArgb(142, 255, 246, 241);
+                surfBot = Color.FromArgb(118, 255, 235, 226);
+                rimTop = Color.FromArgb(220, 255, 255, 255);
+                rimBot = Color.FromArgb(115, 254, 215, 199);
+                outerLine = Color.FromArgb(44, 124, 45, 18);
+                mainCol = Color.FromRgb(28, 22, 22);
+                subCol = Color.FromRgb(104, 74, 68);
             }
             else if (isOcean)
             {
-                surfTop = Color.FromArgb(245, 242, 250, 255);
-                surfBot = Color.FromArgb(243, 228, 244, 254);
-                rimTop = Color.FromArgb(248, 255, 255, 255);
-                rimBot = Color.FromArgb(155, 186, 230, 253);
-                outerLine = Color.FromArgb(40, 12, 74, 110);
-                mainCol = Color.FromRgb(12, 32, 56);
-                subCol = Color.FromRgb(56, 96, 126);
+                surfTop = Color.FromArgb(142, 240, 249, 255);
+                surfBot = Color.FromArgb(118, 224, 242, 254);
+                rimTop = Color.FromArgb(220, 255, 255, 255);
+                rimBot = Color.FromArgb(118, 186, 230, 253);
+                outerLine = Color.FromArgb(44, 12, 74, 110);
+                mainCol = Color.FromRgb(12, 30, 52);
+                subCol = Color.FromRgb(52, 90, 120);
             }
             else
             {
-                surfTop = Color.FromArgb(244, 248, 250, 253);
-                surfBot = Color.FromArgb(242, 240, 244, 249);
-                rimTop = Color.FromArgb(245, 255, 255, 255);
-                rimBot = Color.FromArgb(140, 255, 255, 255);
-                outerLine = Color.FromArgb(34, 15, 23, 42);
-                mainCol = Color.FromRgb(24, 28, 36);
-                subCol = Color.FromRgb(92, 102, 118);
+                // macOS Sequoia / Sonoma light frosted glass (sits over live DWM Acrylic backdrop)
+                surfTop = Color.FromArgb(138, 250, 252, 255);
+                surfBot = Color.FromArgb(114, 240, 244, 250);
+                rimTop = Color.FromArgb(224, 255, 255, 255);
+                rimBot = Color.FromArgb(112, 255, 255, 255);
+                outerLine = Color.FromArgb(40, 15, 23, 42);
+                mainCol = Color.FromRgb(20, 25, 34);
+                subCol = Color.FromRgb(82, 92, 108);
             }
 
             mainBr = FrozenBrushCache.Get(mainCol);
             subBr = FrozenBrushCache.Get(subCol);
-            cardIdle = FrozenBrushCache.Get(isDark ? Color.FromArgb(22, 255, 255, 255) : Color.FromArgb(176, 255, 255, 255));
-            cardHover = FrozenBrushCache.Get(isDark ? Color.FromArgb(46, 255, 255, 255) : Color.FromArgb(245, 255, 255, 255));
+            cardIdle = FrozenBrushCache.Get(isDark ? Color.FromArgb(26, 255, 255, 255) : Color.FromArgb(132, 255, 255, 255));
+            cardHover = FrozenBrushCache.Get(isDark ? Color.FromArgb(48, 255, 255, 255) : Color.FromArgb(196, 255, 255, 255));
             cardBorder = FrozenBrushCache.Get(isDark
                 ? Color.FromArgb(34, 255, 255, 255)
-                : (isPeach ? Color.FromArgb(26, 124, 45, 18) : (isOcean ? Color.FromArgb(26, 12, 74, 110) : Color.FromArgb(22, 15, 23, 42))));
+                : (isPeach ? Color.FromArgb(26, 124, 45, 18) : (isOcean ? Color.FromArgb(26, 12, 74, 110) : Color.FromArgb(24, 15, 23, 42))));
             subtleBg = FrozenBrushCache.Get(isDark
-                ? Color.FromArgb(28, 255, 255, 255)
-                : (isPeach ? Color.FromArgb(17, 124, 45, 18) : (isOcean ? Color.FromArgb(17, 12, 74, 110) : Color.FromArgb(15, 15, 23, 42))));
+                ? Color.FromArgb(30, 255, 255, 255)
+                : (isPeach ? Color.FromArgb(20, 124, 45, 18) : (isOcean ? Color.FromArgb(20, 12, 74, 110) : Color.FromArgb(18, 15, 23, 42))));
             footerBg = FrozenBrushCache.Get(isDark
-                ? Color.FromArgb(52, 0, 0, 0)
-                : (isPeach ? Color.FromArgb(16, 124, 45, 18) : (isOcean ? Color.FromArgb(16, 12, 74, 110) : Color.FromArgb(14, 15, 23, 42))));
+                ? Color.FromArgb(46, 0, 0, 0)
+                : (isPeach ? Color.FromArgb(18, 124, 45, 18) : (isOcean ? Color.FromArgb(18, 12, 74, 110) : Color.FromArgb(16, 15, 23, 42))));
             sepBr = FrozenBrushCache.Get(isDark
-                ? Color.FromArgb(34, 255, 255, 255)
-                : (isPeach ? Color.FromArgb(24, 124, 45, 18) : (isOcean ? Color.FromArgb(24, 12, 74, 110) : Color.FromArgb(20, 15, 23, 42))));
+                ? Color.FromArgb(36, 255, 255, 255)
+                : (isPeach ? Color.FromArgb(24, 124, 45, 18) : (isOcean ? Color.FromArgb(24, 12, 74, 110) : Color.FromArgb(22, 15, 23, 42))));
 
-            host.Children.Add(new Rectangle { RadiusX = 20, RadiusY = 20, Margin = new Thickness(-7, -2, -7, -10), Fill = FrozenBrushCache.Get(Color.FromArgb(8, 0, 0, 0)), IsHitTestVisible = false });
-            host.Children.Add(new Rectangle { RadiusX = 18, RadiusY = 18, Margin = new Thickness(-4, -1, -4, -6), Fill = FrozenBrushCache.Get(Color.FromArgb(12, 0, 0, 0)), IsHitTestVisible = false });
-            host.Children.Add(new Rectangle { RadiusX = 16, RadiusY = 16, Margin = new Thickness(-2, 0, -2, -3), Fill = FrozenBrushCache.Get(Color.FromArgb(16, 0, 0, 0)), IsHitTestVisible = false });
+            host.Children.Add(new Rectangle { RadiusX = 20, RadiusY = 20, Margin = new Thickness(-8, -2, -8, -11), Fill = FrozenBrushCache.Get(Color.FromArgb(6, 0, 0, 0)), IsHitTestVisible = false });
+            host.Children.Add(new Rectangle { RadiusX = 18, RadiusY = 18, Margin = new Thickness(-4, -1, -4, -6), Fill = FrozenBrushCache.Get(Color.FromArgb(9, 0, 0, 0)), IsHitTestVisible = false });
+            host.Children.Add(new Rectangle { RadiusX = 16, RadiusY = 16, Margin = new Thickness(-2, 0, -2, -3), Fill = FrozenBrushCache.Get(Color.FromArgb(12, 0, 0, 0)), IsHitTestVisible = false });
             host.Children.Add(new Rectangle { RadiusX = 14.5, RadiusY = 14.5, Margin = new Thickness(-0.5), Stroke = FrozenBrushCache.Get(outerLine), StrokeThickness = 1.0, IsHitTestVisible = false });
-            host.Children.Add(new Rectangle
+            var glassSurface = new Rectangle
             {
                 RadiusX = 14, RadiusY = 14,
                 Fill = new LinearGradientBrush(surfTop, surfBot, new Point(0, 0), new Point(0, 1)),
                 Stroke = new LinearGradientBrush(rimTop, rimBot, new Point(0, 0), new Point(1, 1)),
                 StrokeThickness = 1.0,
                 IsHitTestVisible = false
-            });
+            };
+            host.Children.Add(glassSurface);
+            DwmGlass.AttachToElement(glassSurface, 14.0, th, true);
         }
 
         public static ResourceDictionary BuildContextMenuResources(bool isDark)

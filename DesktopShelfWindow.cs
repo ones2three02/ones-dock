@@ -1363,12 +1363,12 @@ namespace LucDockApp
 
             if (!isFrameless)
             {
-                // Multi-ring pure-GPU feathered elevation shadow + glass surface matching Dock & Control Center
-                shellGrid.Children.Add(new Rectangle { RadiusX = 24, RadiusY = 24, Margin = new Thickness(-7, -2, -7, -10), Fill = FrozenBrushCache.Get(Color.FromArgb(7, 0, 0, 0)), IsHitTestVisible = false });
-                shellGrid.Children.Add(new Rectangle { RadiusX = 21, RadiusY = 21, Margin = new Thickness(-4, -1, -4, -6), Fill = FrozenBrushCache.Get(Color.FromArgb(11, 0, 0, 0)), IsHitTestVisible = false });
-                shellGrid.Children.Add(new Rectangle { RadiusX = 19, RadiusY = 19, Margin = new Thickness(-2, 0, -2, -3), Fill = FrozenBrushCache.Get(Color.FromArgb(14, 0, 0, 0)), IsHitTestVisible = false });
+                // Feathered elevation shadow + live DWM Acrylic backdrop + Sequoia translucent glass surface
+                shellGrid.Children.Add(new Rectangle { RadiusX = 24, RadiusY = 24, Margin = new Thickness(-7, -2, -7, -10), Fill = FrozenBrushCache.Get(Color.FromArgb(5, 0, 0, 0)), IsHitTestVisible = false });
+                shellGrid.Children.Add(new Rectangle { RadiusX = 21, RadiusY = 21, Margin = new Thickness(-4, -1, -4, -6), Fill = FrozenBrushCache.Get(Color.FromArgb(8, 0, 0, 0)), IsHitTestVisible = false });
+                shellGrid.Children.Add(new Rectangle { RadiusX = 19, RadiusY = 19, Margin = new Thickness(-2, 0, -2, -3), Fill = FrozenBrushCache.Get(Color.FromArgb(11, 0, 0, 0)), IsHitTestVisible = false });
                 shellGrid.Children.Add(new Rectangle { RadiusX = 18.5, RadiusY = 18.5, Margin = new Thickness(-0.5), Stroke = FrozenBrushCache.Get(oLine), StrokeThickness = 1.0, IsHitTestVisible = false });
-                shellGrid.Children.Add(new Rectangle
+                var shelfGlassBody = new Rectangle
                 {
                     RadiusX = 18,
                     RadiusY = 18,
@@ -1376,7 +1376,9 @@ namespace LucDockApp
                     Stroke = new LinearGradientBrush(sTop, sBot, new Point(0, 0), new Point(0, 1)),
                     StrokeThickness = 1.0,
                     IsHitTestVisible = false
-                });
+                };
+                shellGrid.Children.Add(shelfGlassBody);
+                DwmGlass.AttachToElement(shelfGlassBody, 18.0, theme, false);
             }
 
             _shellChromeWrap = new Border
@@ -1686,9 +1688,9 @@ namespace LucDockApp
         private void BuildCollapsedCapsule(Color fTop, Color fBot, Color sTop, Color sBot, Color oLine)
         {
             var cap = new Grid { Cursor = Cursors.Hand };
-            cap.Children.Add(new Rectangle { RadiusX = 20, RadiusY = 20, Margin = new Thickness(-4, -1, -4, -5), Fill = FrozenBrushCache.Get(Color.FromArgb(12, 0, 0, 0)), IsHitTestVisible = false });
+            cap.Children.Add(new Rectangle { RadiusX = 20, RadiusY = 20, Margin = new Thickness(-4, -1, -4, -5), Fill = FrozenBrushCache.Get(Color.FromArgb(9, 0, 0, 0)), IsHitTestVisible = false });
             cap.Children.Add(new Rectangle { RadiusX = 18.5, RadiusY = 18.5, Margin = new Thickness(-0.5), Stroke = FrozenBrushCache.Get(oLine), StrokeThickness = 1.0, IsHitTestVisible = false });
-            cap.Children.Add(new Rectangle
+            var capBody = new Rectangle
             {
                 RadiusX = 18,
                 RadiusY = 18,
@@ -1696,7 +1698,9 @@ namespace LucDockApp
                 Stroke = new LinearGradientBrush(sTop, sBot, new Point(0, 0), new Point(1, 1)),
                 StrokeThickness = 1.0,
                 IsHitTestVisible = false
-            });
+            };
+            cap.Children.Add(capBody);
+            DwmGlass.AttachToElement(capBody, 18.0, _prefs.Theme ?? "light", false);
 
             var row = new StackPanel
             {

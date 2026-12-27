@@ -554,52 +554,56 @@ namespace LucDockApp
 
         public static void GetGlassColors(string theme, double opacity, out Color fillTop, out Color fillBot, out Color strokeTop, out Color strokeBot, out Color outerLine, out Color textMain, out Color textSub, out Color dotNormal)
         {
-            byte aTop = (byte)Math.Max(90, Math.Min(250, Math.Round(opacity * 255.0)));
-            byte aBot = (byte)Math.Max(75, Math.Min(235, Math.Round(opacity * 225.0)));
+            // macOS Sequoia / Sonoma translucent frosted glass tuning (designed to sit over live DWM Gaussian Acrylic)
+            double t = Math.Max(0.0, Math.Min(1.0, (opacity - 0.35) / 0.65));
+            byte aLightTop = (byte)Math.Round(72.0 + t * 64.0);   // ~28%..53% (default 0.88 -> ~48%)
+            byte aLightBot = (byte)Math.Round(52.0 + t * 52.0);   // ~20%..41% (default 0.88 -> ~37%)
+            byte aDarkTop  = (byte)Math.Round(86.0 + t * 64.0);   // ~34%..59% (default 0.88 -> ~54%)
+            byte aDarkBot  = (byte)Math.Round(72.0 + t * 56.0);   // ~28%..50% (default 0.88 -> ~46%)
 
             if (theme == "peach")
             {
-                fillTop = Color.FromArgb(aTop, 255, 246, 242);
-                fillBot = Color.FromArgb(aBot, 255, 234, 226);
-                strokeTop = Color.FromArgb(248, 255, 255, 255);
-                strokeBot = Color.FromArgb(145, 255, 232, 222);
-                outerLine = Color.FromArgb(40, 124, 45, 18);
-                textMain = Color.FromRgb(30, 27, 36);
-                textSub = Color.FromRgb(107, 79, 75);
-                dotNormal = Color.FromArgb(190, 124, 45, 18);
+                fillTop = Color.FromArgb(aLightTop, 255, 245, 240);
+                fillBot = Color.FromArgb(aLightBot, 255, 232, 224);
+                strokeTop = Color.FromArgb(220, 255, 255, 255);
+                strokeBot = Color.FromArgb(110, 255, 228, 218);
+                outerLine = Color.FromArgb(44, 124, 45, 18);
+                textMain = Color.FromRgb(30, 24, 30);
+                textSub = Color.FromRgb(104, 76, 72);
+                dotNormal = Color.FromArgb(195, 124, 45, 18);
             }
             else if (theme == "ocean")
             {
-                fillTop = Color.FromArgb(aTop, 240, 250, 255);
-                fillBot = Color.FromArgb(aBot, 224, 242, 254);
-                strokeTop = Color.FromArgb(248, 255, 255, 255);
-                strokeBot = Color.FromArgb(150, 186, 230, 253);
-                outerLine = Color.FromArgb(42, 12, 74, 110);
-                textMain = Color.FromRgb(12, 34, 58);
-                textSub = Color.FromRgb(56, 98, 128);
-                dotNormal = Color.FromArgb(190, 12, 74, 110);
+                fillTop = Color.FromArgb(aLightTop, 238, 248, 255);
+                fillBot = Color.FromArgb(aLightBot, 220, 240, 254);
+                strokeTop = Color.FromArgb(220, 255, 255, 255);
+                strokeBot = Color.FromArgb(115, 186, 230, 253);
+                outerLine = Color.FromArgb(46, 12, 74, 110);
+                textMain = Color.FromRgb(12, 32, 54);
+                textSub = Color.FromRgb(52, 92, 122);
+                dotNormal = Color.FromArgb(195, 12, 74, 110);
             }
             else if (theme == "dark")
             {
-                fillTop = Color.FromArgb(aTop, 30, 36, 48);
-                fillBot = Color.FromArgb(aBot, 18, 23, 34);
-                strokeTop = Color.FromArgb(95, 255, 255, 255);
-                strokeBot = Color.FromArgb(30, 255, 255, 255);
-                outerLine = Color.FromArgb(110, 0, 0, 0);
-                textMain = Color.FromRgb(241, 245, 249);
-                textSub = Color.FromRgb(148, 163, 184);
-                dotNormal = Color.FromArgb(215, 226, 232, 240);
+                fillTop = Color.FromArgb(aDarkTop, 32, 36, 44);
+                fillBot = Color.FromArgb(aDarkBot, 20, 23, 30);
+                strokeTop = Color.FromArgb(78, 255, 255, 255);
+                strokeBot = Color.FromArgb(24, 255, 255, 255);
+                outerLine = Color.FromArgb(120, 0, 0, 0);
+                textMain = Color.FromRgb(244, 247, 252);
+                textSub = Color.FromRgb(166, 178, 196);
+                dotNormal = Color.FromArgb(225, 236, 242, 248);
             }
-            else // light
+            else // light (Sequoia / Sonoma neutral frosted glass)
             {
-                fillTop = Color.FromArgb(aTop, 255, 255, 255);
-                fillBot = Color.FromArgb(aBot, 244, 247, 252);
-                strokeTop = Color.FromArgb(248, 255, 255, 255);
-                strokeBot = Color.FromArgb(150, 255, 255, 255);
-                outerLine = Color.FromArgb(38, 15, 23, 42);
-                textMain = Color.FromRgb(15, 23, 42);
-                textSub = Color.FromRgb(71, 85, 105);
-                dotNormal = Color.FromArgb(190, 30, 41, 59);
+                fillTop = Color.FromArgb(aLightTop, 252, 253, 255);
+                fillBot = Color.FromArgb(aLightBot, 240, 244, 250);
+                strokeTop = Color.FromArgb(220, 255, 255, 255);
+                strokeBot = Color.FromArgb(108, 255, 255, 255);
+                outerLine = Color.FromArgb(44, 15, 23, 42);
+                textMain = Color.FromRgb(18, 24, 36);
+                textSub = Color.FromRgb(74, 86, 104);
+                dotNormal = Color.FromArgb(195, 30, 41, 59);
             }
         }
     }

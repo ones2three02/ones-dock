@@ -3557,7 +3557,7 @@ namespace LucDockApp
                 if (_lyricSyncTimer != null) _lyricSyncTimer.Stop();
                 if (_isPrimary)
                 {
-                    GpuUsageMonitor.DisposeAll();
+                    GpuUsageSampler.DisposeAll();
                     var peerCopy = new List<DesktopWidgetsWindow>(_peers.Values);
                     _peers.Clear();
                     foreach (var p in peerCopy)
@@ -4415,31 +4415,31 @@ namespace LucDockApp
             else if (st == "card_peach")
             {
                 borderless = false;
-                cardTop = Color.FromArgb(214, 255, 247, 243);
-                cardBot = Color.FromArgb(190, 255, 233, 224);
-                cardStroke = Color.FromArgb(238, 255, 255, 255);
-                textMain = Color.FromRgb(30, 27, 36);
-                textSub = Color.FromRgb(107, 79, 75);
+                cardTop = Color.FromArgb(128, 255, 245, 240);
+                cardBot = Color.FromArgb(100, 255, 232, 222);
+                cardStroke = Color.FromArgb(215, 255, 255, 255);
+                textMain = Color.FromRgb(30, 24, 30);
+                textSub = Color.FromRgb(104, 74, 70);
                 subtleBg = Color.FromArgb(24, 124, 45, 18);
             }
             else if (st == "card_dark")
             {
                 borderless = false;
-                cardTop = Color.FromArgb(208, 24, 30, 44);
-                cardBot = Color.FromArgb(186, 15, 20, 32);
-                cardStroke = Color.FromArgb(65, 255, 255, 255);
-                textMain = Color.FromRgb(244, 247, 252);
-                textSub = Color.FromRgb(165, 180, 200);
+                cardTop = Color.FromArgb(138, 24, 28, 38);
+                cardBot = Color.FromArgb(116, 16, 19, 28);
+                cardStroke = Color.FromArgb(72, 255, 255, 255);
+                textMain = Color.FromRgb(245, 248, 252);
+                textSub = Color.FromRgb(172, 184, 202);
                 subtleBg = Color.FromArgb(30, 255, 255, 255);
             }
-            else // card_light
+            else // card_light (Sequoia / Sonoma frosted light glass)
             {
                 borderless = false;
-                cardTop = Color.FromArgb(216, 255, 255, 255);
-                cardBot = Color.FromArgb(192, 244, 247, 252);
-                cardStroke = Color.FromArgb(242, 255, 255, 255);
-                textMain = Color.FromRgb(15, 23, 42);
-                textSub = Color.FromRgb(71, 85, 105);
+                cardTop = Color.FromArgb(126, 252, 253, 255);
+                cardBot = Color.FromArgb(98, 240, 244, 250);
+                cardStroke = Color.FromArgb(218, 255, 255, 255);
+                textMain = Color.FromRgb(18, 24, 36);
+                textSub = Color.FromRgb(74, 86, 104);
                 subtleBg = Color.FromArgb(20, 15, 23, 42);
             }
         }
@@ -4465,11 +4465,13 @@ namespace LucDockApp
                 };
             }
 
-            // Retina Frosted Light Glass for interactive cards in borderless mode so text stays razor-sharp over clouds!
-            Color bgTop = borderless ? Color.FromArgb(212, 255, 255, 255) : cTop;
-            Color bgBot = borderless ? Color.FromArgb(188, 244, 247, 252) : cBot;
-            Color brd = borderless ? Color.FromArgb(238, 255, 255, 255) : cStroke;
+            // macOS Sequoia translucent frosted glass over live DWM Gaussian Acrylic
+            Color bgTop = borderless ? Color.FromArgb(124, 252, 253, 255) : cTop;
+            Color bgBot = borderless ? Color.FromArgb(96, 240, 244, 250) : cBot;
+            Color brd = borderless ? Color.FromArgb(215, 255, 255, 255) : cStroke;
             double rad = compactPad ? 18.0 : 20.0;
+            string wst = _prefs.WidgetStyle ?? "borderless_white";
+            string cardBackdropTheme = (wst == "card_dark") ? "dark" : ((wst == "card_peach") ? "peach" : "light");
 
             var host = new Grid
             {
@@ -4479,19 +4481,19 @@ namespace LucDockApp
                 SnapsToDevicePixels = false
             };
 
-            // 2-step pure-GPU soft feathered shadow (zero CPU DropShadowEffect!)
+            // 2-step soft feathered shadow + crisp outer hairline
             host.Children.Add(new Rectangle
             {
                 RadiusX = rad + 4, RadiusY = rad + 4,
                 Margin = new Thickness(-3, -1, -3, -5),
-                Fill = FrozenBrushCache.Get(Color.FromArgb(8, 15, 23, 42)),
+                Fill = FrozenBrushCache.Get(Color.FromArgb(6, 10, 15, 28)),
                 IsHitTestVisible = false
             });
             host.Children.Add(new Rectangle
             {
                 RadiusX = rad + 2, RadiusY = rad + 2,
                 Margin = new Thickness(-1.2, 0, -1.2, -2.5),
-                Fill = FrozenBrushCache.Get(Color.FromArgb(12, 15, 23, 42)),
+                Fill = FrozenBrushCache.Get(Color.FromArgb(9, 10, 15, 28)),
                 IsHitTestVisible = false
             });
 
@@ -4500,7 +4502,7 @@ namespace LucDockApp
             {
                 RadiusX = rad + 0.5, RadiusY = rad + 0.5,
                 Margin = new Thickness(-0.5),
-                Stroke = FrozenBrushCache.Get(Color.FromArgb(26, 15, 23, 42)),
+                Stroke = FrozenBrushCache.Get(cardBackdropTheme == "dark" ? Color.FromArgb(95, 0, 0, 0) : Color.FromArgb(32, 15, 23, 42)),
                 StrokeThickness = 1.0,
                 IsHitTestVisible = false
             });
@@ -4514,6 +4516,7 @@ namespace LucDockApp
                 Child = child
             };
             host.Children.Add(glassBody);
+            DwmGlass.AttachToElement(glassBody, rad, cardBackdropTheme, false);
 
             return host;
         }

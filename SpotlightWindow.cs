@@ -254,19 +254,21 @@ namespace LucDockApp
             };
             FluentMotion.BindFlyoutTransform(host, 0.5, 0.0, -10, out _scaleTf, out _slideTf);
 
-            // Pure-GPU 4-step feathered shadow + Retina dual-stroke glass card
-            host.Children.Add(new Rectangle { RadiusX = 28, RadiusY = 28, Margin = new Thickness(-8, -4, -8, -12), Fill = FrozenBrushCache.Get(Color.FromArgb(8, 15, 23, 42)), IsHitTestVisible = false });
-            host.Children.Add(new Rectangle { RadiusX = 25.5, RadiusY = 25.5, Margin = new Thickness(-5, -2, -5, -7), Fill = FrozenBrushCache.Get(Color.FromArgb(12, 15, 23, 42)), IsHitTestVisible = false });
-            host.Children.Add(new Rectangle { RadiusX = 23.5, RadiusY = 23.5, Margin = new Thickness(-2.2, -0.5, -2.2, -3.5), Fill = FrozenBrushCache.Get(Color.FromArgb(17, 15, 23, 42)), IsHitTestVisible = false });
+            // Pure-GPU feathered shadow + real DWM Acrylic backdrop + Sequoia dual-stroke glass card
+            host.Children.Add(new Rectangle { RadiusX = 28, RadiusY = 28, Margin = new Thickness(-8, -4, -8, -12), Fill = FrozenBrushCache.Get(Color.FromArgb(6, 15, 23, 42)), IsHitTestVisible = false });
+            host.Children.Add(new Rectangle { RadiusX = 25.5, RadiusY = 25.5, Margin = new Thickness(-5, -2, -5, -7), Fill = FrozenBrushCache.Get(Color.FromArgb(9, 15, 23, 42)), IsHitTestVisible = false });
+            host.Children.Add(new Rectangle { RadiusX = 23.5, RadiusY = 23.5, Margin = new Thickness(-2.2, -0.5, -2.2, -3.5), Fill = FrozenBrushCache.Get(Color.FromArgb(13, 15, 23, 42)), IsHitTestVisible = false });
             host.Children.Add(new Rectangle { RadiusX = 21.5, RadiusY = 21.5, Margin = new Thickness(-0.5), Stroke = FrozenBrushCache.Get(oLine), StrokeThickness = 1.0, IsHitTestVisible = false });
-            host.Children.Add(new Rectangle
+            var spGlassBody = new Rectangle
             {
                 RadiusX = 21, RadiusY = 21,
                 Fill = new LinearGradientBrush(fTop, fBot, new Point(0, 0), new Point(0, 1)),
                 Stroke = new LinearGradientBrush(sTop, sBot, new Point(0, 0), new Point(1, 1)),
                 StrokeThickness = 1.0,
                 IsHitTestVisible = false
-            });
+            };
+            host.Children.Add(spGlassBody);
+            DwmGlass.AttachToElement(spGlassBody, 21.0, spTheme, true);
 
             var stack = new StackPanel();
 

@@ -3120,37 +3120,40 @@ namespace LucDockApp
 
     public class TopBarWindow : Window
     {
-        public const int BarHeight = 44;
-        private const int ReserveHeight = 40;
+        public const int BarHeight = 30;
+        private const int ReserveHeight = 30;
         private IntPtr _hwnd = IntPtr.Zero;
         private bool _appBarRegistered;
+        private string _currentTheme = "light";
+        private readonly Border _barSurface;
         private readonly TextBlock _activeAppText;
         private readonly TextBlock _cpuText;
         private readonly TextBlock _memText;
         private readonly TextBlock _imeText;
+        private readonly Border _imeBadge;
         private readonly TextBlock _timeText;
         private readonly TextBlock _dateText;
         private readonly UIElement _statChip;
         private readonly UIElement _statSep;
-        private readonly List<Rectangle> _glassBodies = new List<Rectangle>();
-        private readonly List<Rectangle> _glassOutlines = new List<Rectangle>();
         private readonly List<TextBlock> _mainTexts = new List<TextBlock>();
         private readonly List<TextBlock> _subTexts = new List<TextBlock>();
+        private readonly List<Border> _seps = new List<Border>();
+        private readonly List<Border> _glyphFills = new List<Border>();
+        private readonly List<Ellipse> _ccDots = new List<Ellipse>();
+        private readonly List<Border> _ccTracks = new List<Border>();
         private readonly DispatcherTimer _timer;
         private ulong _prevIdle, _prevKernel, _prevUser;
         private bool _hasCpuSample;
         private bool _hiddenForFullscreen;
+        private Brush _hoverChipBrush = FrozenBrushCache.Get(Color.FromArgb(20, 15, 23, 42));
 
         public TopBarWindow(DockPrefs prefs, Action onOpenSettings, Action onOpenControlCenter = null, Action onOpenCalendar = null)
         {
-            WindowStyle = WindowStyle.None;
-            AllowsTransparency = true;
-            Background = Brushes.Transparent;
+            DwmGlass.ConfigureChrome(this);
             Topmost = true;
             ShowInTaskbar = false;
             ShowActivated = false;
             AllowDrop = true;
-            ResizeMode = ResizeMode.NoResize;
             Height = BarHeight;
             Left = 0;
             Top = 0;
@@ -3160,15 +3163,16 @@ namespace LucDockApp
             var canvas = new Grid
             {
                 Background = Brushes.Transparent,
-                Margin = new Thickness(16, 7, 16, 0),
-                VerticalAlignment = VerticalAlignment.Top
+                Margin = new Thickness(12, 0, 12, 0),
+                VerticalAlignment = VerticalAlignment.Stretch
             };
 
-            // ================= LEFT FLOATING RETINA GLASS ISLAND =================
+            // ================= LEFT MACOS SEQUOIA MENU STRIP =================
             var leftRow = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
-                VerticalAlignment = VerticalAlignment.Center
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Left
             };
 
             var startBtn = BuildHoverChip(BuildStartGlyph(), () => Native.SendWinKey());
@@ -3180,10 +3184,10 @@ namespace LucDockApp
                 Text = L10n.T("dock_desktop"),
                 FontSize = 12.5,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = FrozenBrushCache.Get(Color.FromRgb(15, 23, 42)),
+                Foreground = FrozenBrushCache.Get(Color.FromRgb(18, 24, 36)),
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(6, 0, 6, 0),
-                MaxWidth = 200,
+                Margin = new Thickness(4, 0, 4, 0),
+                MaxWidth = 220,
                 TextTrimming = TextTrimming.CharacterEllipsis
             };
             _mainTexts.Add(_activeAppText);
@@ -3199,23 +3203,21 @@ namespace LucDockApp
                 if (onOpenSettings != null) onOpenSettings();
             }));
 
-            var leftIsland = WrapInGlassIsland(leftRow);
-            leftIsland.HorizontalAlignment = HorizontalAlignment.Left;
-
-            // ================= RIGHT FLOATING RETINA GLASS ISLAND =================
+            // ================= RIGHT MACOS SEQUOIA STATUS STRIP =================
             var rightRow = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
-                VerticalAlignment = VerticalAlignment.Center
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Right
             };
 
             // Color-coded minimal telemetry pill (coral dot CPU + sky dot MEM)
             var statRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            statRow.Children.Add(new Ellipse { Width = 6, Height = 6, Fill = FrozenBrushCache.Get(Color.FromRgb(249, 115, 22)), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 5, 0) });
+            statRow.Children.Add(new Ellipse { Width = 5.5, Height = 5.5, Fill = FrozenBrushCache.Get(Color.FromRgb(249, 115, 22)), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 5, 0) });
             _cpuText = ThemePalette.Tabular(new TextBlock { Text = "--%", FontSize = 11.5, FontWeight = FontWeights.Medium, Foreground = FrozenBrushCache.Get(Color.FromRgb(51, 65, 85)), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 9, 0) });
             _subTexts.Add(_cpuText);
             statRow.Children.Add(_cpuText);
-            statRow.Children.Add(new Ellipse { Width = 6, Height = 6, Fill = FrozenBrushCache.Get(Color.FromRgb(14, 165, 233)), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 5, 0) });
+            statRow.Children.Add(new Ellipse { Width = 5.5, Height = 5.5, Fill = FrozenBrushCache.Get(Color.FromRgb(14, 165, 233)), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 5, 0) });
             _memText = ThemePalette.Tabular(new TextBlock { Text = "--%", FontSize = 11.5, FontWeight = FontWeights.Medium, Foreground = FrozenBrushCache.Get(Color.FromRgb(51, 65, 85)), VerticalAlignment = VerticalAlignment.Center });
             _subTexts.Add(_memText);
             statRow.Children.Add(_memText);
@@ -3234,27 +3236,27 @@ namespace LucDockApp
                 Text = "中",
                 FontSize = 11,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = FrozenBrushCache.Get(Color.FromRgb(15, 23, 42)),
+                Foreground = FrozenBrushCache.Get(Color.FromRgb(18, 24, 36)),
                 VerticalAlignment = VerticalAlignment.Center
             };
             _mainTexts.Add(_imeText);
-            var imeBadge = new Border
+            _imeBadge = new Border
             {
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(6, 2, 6, 2),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(5.5, 1.5, 5.5, 1.5),
                 Background = FrozenBrushCache.Get(Color.FromArgb(20, 15, 23, 42)),
                 Child = _imeText
             };
-            var imeChip = BuildHoverChip(imeBadge, () => Native.SendWinCombo(Native.VK_SPACE));
+            var imeChip = BuildHoverChip(_imeBadge, () => Native.SendWinCombo(Native.VK_SPACE));
             imeChip.Padding = new Thickness(3, 2, 3, 2);
             rightRow.Children.Add(imeChip);
 
-            // Control Center toggle glyph (Retina Frosted Control Center!)
+            // Control Center toggle glyph
             var ccChip = BuildHoverChip(BuildControlCenterGlyph(), () => { if (onOpenControlCenter != null) onOpenControlCenter(); else Native.SendWinCombo(Native.VK_A); });
             rightRow.Children.Add(ccChip);
             rightRow.Children.Add(BuildMiniSep());
 
-            // Crisp Date + Bold Time (Retina Frosted Calendar!)
+            // Crisp Date + Bold Time
             var clockRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             _dateText = new TextBlock
             {
@@ -3266,9 +3268,9 @@ namespace LucDockApp
             _subTexts.Add(_dateText);
             _timeText = new TextBlock
             {
-                FontSize = 12.5,
+                FontSize = 12.2,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = FrozenBrushCache.Get(Color.FromRgb(15, 23, 42)),
+                Foreground = FrozenBrushCache.Get(Color.FromRgb(18, 24, 36)),
                 VerticalAlignment = VerticalAlignment.Center
             };
             _mainTexts.Add(_timeText);
@@ -3276,12 +3278,16 @@ namespace LucDockApp
             clockRow.Children.Add(_timeText);
             rightRow.Children.Add(BuildHoverChip(clockRow, () => { if (onOpenCalendar != null) onOpenCalendar(); else Native.SendWinCombo(Native.VK_N); }));
 
-            var rightIsland = WrapInGlassIsland(rightRow);
-            rightIsland.HorizontalAlignment = HorizontalAlignment.Right;
+            canvas.Children.Add(leftRow);
+            canvas.Children.Add(rightRow);
 
-            canvas.Children.Add(leftIsland);
-            canvas.Children.Add(rightIsland);
-            Content = canvas;
+            // Full-width macOS Sequoia translucent menu bar tint + crisp 1px bottom hairline over native DWM Acrylic
+            _barSurface = new Border
+            {
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Child = canvas
+            };
+            Content = _barSurface;
 
             ApplyPrefs(prefs);
 
@@ -3289,6 +3295,7 @@ namespace LucDockApp
             {
                 _hwnd = new WindowInteropHelper(this).Handle;
                 Native.ApplyDockWindowStyles(_hwnd, false);
+                DwmGlass.ApplyNativeBackdrop(_hwnd, _currentTheme, false, true);
                 RegisterAppBar();
             };
             Closed += (s, e) =>
@@ -3303,86 +3310,65 @@ namespace LucDockApp
             _timer.Start();
         }
 
-        private Grid WrapInGlassIsland(UIElement inner)
-        {
-            var host = new Grid
-            {
-                Height = 32,
-                VerticalAlignment = VerticalAlignment.Top,
-                UseLayoutRounding = false,
-                SnapsToDevicePixels = false
-            };
-
-            // 4-step soft feathered shadow matching bottom LucDock Retina DNA
-            host.Children.Add(new Rectangle { RadiusX = 20, RadiusY = 20, Margin = new Thickness(-4, -1.5, -4, -5), Fill = FrozenBrushCache.Get(Color.FromArgb(6, 15, 23, 42)), IsHitTestVisible = false });
-            host.Children.Add(new Rectangle { RadiusX = 18.5, RadiusY = 18.5, Margin = new Thickness(-2.5, -0.5, -2.5, -3.2), Fill = FrozenBrushCache.Get(Color.FromArgb(10, 15, 23, 42)), IsHitTestVisible = false });
-            host.Children.Add(new Rectangle { RadiusX = 17.2, RadiusY = 17.2, Margin = new Thickness(-1, 0, -1, -1.8), Fill = FrozenBrushCache.Get(Color.FromArgb(14, 15, 23, 42)), IsHitTestVisible = false });
-
-            var outline = new Rectangle
-            {
-                RadiusX = 16.5, RadiusY = 16.5,
-                Margin = new Thickness(-0.5),
-                Stroke = FrozenBrushCache.Get(Color.FromArgb(34, 15, 23, 42)),
-                StrokeThickness = 1.0,
-                IsHitTestVisible = false
-            };
-            var body = new Rectangle
-            {
-                RadiusX = 16, RadiusY = 16,
-                Fill = new LinearGradientBrush(Color.FromArgb(228, 255, 255, 255), Color.FromArgb(198, 244, 247, 252), new Point(0, 0), new Point(0, 1)),
-                Stroke = new LinearGradientBrush(Color.FromArgb(248, 255, 255, 255), Color.FromArgb(150, 255, 255, 255), new Point(0, 0), new Point(0, 1)),
-                StrokeThickness = 1.0,
-                IsHitTestVisible = false
-            };
-            _glassOutlines.Add(outline);
-            _glassBodies.Add(body);
-            host.Children.Add(outline);
-            host.Children.Add(body);
-
-            var pad = new Border { Padding = new Thickness(9, 0, 9, 0), Background = Brushes.Transparent, Child = inner };
-            host.Children.Add(pad);
-            return host;
-        }
-
         public void ApplyPrefs(DockPrefs prefs)
         {
             if (prefs == null) return;
+            _currentTheme = (prefs.Theme ?? "light").ToLowerInvariant();
+            bool isDark = (_currentTheme == "dark");
             _statChip.Visibility = prefs.ShowTopBarStats ? Visibility.Visible : Visibility.Collapsed;
             _statSep.Visibility = prefs.ShowTopBarStats ? Visibility.Visible : Visibility.Collapsed;
 
             Color fTop, fBot, sTop, sBot, oLine, tMain, tSub, dotN;
-            ThemePalette.GetGlassColors(prefs.Theme, prefs.GlassOpacity, out fTop, out fBot, out sTop, out sBot, out oLine, out tMain, out tSub, out dotN);
+            ThemePalette.GetGlassColors(prefs.Theme, Math.Min(0.86, prefs.GlassOpacity), out fTop, out fBot, out sTop, out sBot, out oLine, out tMain, out tSub, out dotN);
 
-            var fillBrush = new LinearGradientBrush(fTop, fBot, new Point(0, 0), new Point(0, 1));
-            var strokeBrush = new LinearGradientBrush(sTop, sBot, new Point(0, 0), new Point(0, 1));
-            var outBrush = FrozenBrushCache.Get(oLine);
+            // Lighter tint on the top menu bar so live wallpaper colors breathe smoothly through DWM Acrylic
+            Color barTop = Color.FromArgb((byte)Math.Round(fTop.A * 0.72), fTop.R, fTop.G, fTop.B);
+            Color barBot = Color.FromArgb((byte)Math.Round(fBot.A * 0.72), fBot.R, fBot.G, fBot.B);
+            _barSurface.Background = new LinearGradientBrush(barTop, barBot, new Point(0, 0), new Point(0, 1));
+            _barSurface.BorderBrush = FrozenBrushCache.Get(isDark ? Color.FromArgb(36, 255, 255, 255) : Color.FromArgb(28, 15, 23, 42));
+
             var mainBrush = FrozenBrushCache.Get(tMain);
             var subBrush = FrozenBrushCache.Get(tSub);
+            var sepBrush = FrozenBrushCache.Get(isDark ? Color.FromArgb(40, 255, 255, 255) : Color.FromArgb(32, 15, 23, 42));
+            var trackBrush = FrozenBrushCache.Get(isDark ? Color.FromArgb(88, 255, 255, 255) : Color.FromArgb(62, 15, 23, 42));
+            _hoverChipBrush = FrozenBrushCache.Get(isDark ? Color.FromArgb(32, 255, 255, 255) : Color.FromArgb(20, 15, 23, 42));
+            _imeBadge.Background = FrozenBrushCache.Get(isDark ? Color.FromArgb(32, 255, 255, 255) : Color.FromArgb(20, 15, 23, 42));
 
-            foreach (var r in _glassBodies) { r.Fill = fillBrush; r.Stroke = strokeBrush; }
-            foreach (var r in _glassOutlines) { r.Stroke = outBrush; }
             foreach (var t in _mainTexts) { t.Foreground = mainBrush; }
             foreach (var t in _subTexts) { t.Foreground = subBrush; }
+            foreach (var sp in _seps) { sp.Background = sepBrush; }
+            foreach (var gf in _glyphFills) { gf.Background = mainBrush; }
+            foreach (var dt in _ccDots) { dt.Fill = mainBrush; }
+            foreach (var tr in _ccTracks) { tr.Background = trackBrush; }
+
+            if (_hwnd != IntPtr.Zero)
+                DwmGlass.ApplyNativeBackdrop(_hwnd, _currentTheme, false, true);
         }
 
         private UIElement BuildMiniSep()
         {
-            return new Border
+            var b = new Border
             {
                 Width = 1,
-                Height = 13,
-                Margin = new Thickness(4, 0, 4, 0),
+                Height = 12,
+                Margin = new Thickness(5, 0, 5, 0),
                 VerticalAlignment = VerticalAlignment.Center,
-                Background = FrozenBrushCache.Get(Color.FromArgb(36, 15, 23, 42))
+                Background = FrozenBrushCache.Get(Color.FromArgb(32, 15, 23, 42))
             };
+            _seps.Add(b);
+            return b;
         }
 
         private UIElement BuildStartGlyph()
         {
             var g = new UniformGrid { Rows = 2, Columns = 2, Width = 11.5, Height = 11.5, VerticalAlignment = VerticalAlignment.Center };
-            var br = FrozenBrushCache.Get(Color.FromRgb(15, 23, 42));
+            var br = FrozenBrushCache.Get(Color.FromRgb(18, 24, 36));
             for (int i = 0; i < 4; i++)
-                g.Children.Add(new Border { Background = br, CornerRadius = new CornerRadius(1.3), Margin = new Thickness(0.7) });
+            {
+                var tile = new Border { Background = br, CornerRadius = new CornerRadius(1.3), Margin = new Thickness(0.7) };
+                _glyphFills.Add(tile);
+                g.Children.Add(tile);
+            }
             return g;
         }
 
@@ -3390,12 +3376,18 @@ namespace LucDockApp
         {
             var sp = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             var r1 = new Grid { Width = 14.5, Height = 5.5, Margin = new Thickness(0, 0, 0, 1.8) };
-            r1.Children.Add(new Border { CornerRadius = new CornerRadius(2.75), Background = FrozenBrushCache.Get(Color.FromArgb(62, 15, 23, 42)) });
-            r1.Children.Add(new Ellipse { Width = 4.6, Height = 4.6, Fill = FrozenBrushCache.Get(Color.FromRgb(15, 23, 42)), HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, 0.6, 0) });
+            var tr1 = new Border { CornerRadius = new CornerRadius(2.75), Background = FrozenBrushCache.Get(Color.FromArgb(62, 15, 23, 42)) };
+            var d1 = new Ellipse { Width = 4.6, Height = 4.6, Fill = FrozenBrushCache.Get(Color.FromRgb(18, 24, 36)), HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, 0.6, 0) };
+            _ccTracks.Add(tr1); _ccDots.Add(d1);
+            r1.Children.Add(tr1);
+            r1.Children.Add(d1);
 
             var r2 = new Grid { Width = 14.5, Height = 5.5 };
-            r2.Children.Add(new Border { CornerRadius = new CornerRadius(2.75), Background = FrozenBrushCache.Get(Color.FromArgb(62, 15, 23, 42)) });
-            r2.Children.Add(new Ellipse { Width = 4.6, Height = 4.6, Fill = FrozenBrushCache.Get(Color.FromRgb(15, 23, 42)), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0.6, 0, 0, 0) });
+            var tr2 = new Border { CornerRadius = new CornerRadius(2.75), Background = FrozenBrushCache.Get(Color.FromArgb(62, 15, 23, 42)) };
+            var d2 = new Ellipse { Width = 4.6, Height = 4.6, Fill = FrozenBrushCache.Get(Color.FromRgb(18, 24, 36)), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0.6, 0, 0, 0) };
+            _ccTracks.Add(tr2); _ccDots.Add(d2);
+            r2.Children.Add(tr2);
+            r2.Children.Add(d2);
 
             sp.Children.Add(r1);
             sp.Children.Add(r2);
@@ -3407,8 +3399,8 @@ namespace LucDockApp
             var tb = new TextBlock
             {
                 Text = label,
-                FontSize = 11.5,
-                Foreground = FrozenBrushCache.Get(Color.FromRgb(71, 85, 105)),
+                FontSize = 11.8,
+                Foreground = FrozenBrushCache.Get(Color.FromRgb(58, 70, 88)),
                 VerticalAlignment = VerticalAlignment.Center
             };
             _subTexts.Add(tb);
@@ -3419,14 +3411,14 @@ namespace LucDockApp
         {
             var bd = new Border
             {
-                CornerRadius = new CornerRadius(11),
-                Padding = new Thickness(7, 4, 7, 4),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(7, 3, 7, 3),
                 Background = Brushes.Transparent,
                 Cursor = Cursors.Hand,
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = child
             };
-            bd.MouseEnter += (s, e) => bd.Background = FrozenBrushCache.Get(Color.FromArgb(20, 15, 23, 42));
+            bd.MouseEnter += (s, e) => bd.Background = _hoverChipBrush;
             bd.MouseLeave += (s, e) => bd.Background = Brushes.Transparent;
             bd.MouseLeftButtonUp += (s, e) => { if (onClick != null) onClick(); };
             return bd;
@@ -4481,6 +4473,7 @@ namespace LucDockApp
         private readonly string _prefsPath;
         private readonly string _readyEventName;
         private bool _readyEventSignaled;
+        private GlassBackdropWindow _dockBackdrop;
         private DockPrefs _prefs;
         private SettingsWindow _settingsWin;
         private bool _settingsHiddenByShowDesktop;
@@ -4650,10 +4643,10 @@ namespace LucDockApp
                 SnapsToDevicePixels = false
             };
 
-            var s1 = new Rectangle { RadiusX = 30, RadiusY = 30, Margin = new Thickness(-6, -3, -6, -8), Fill = FrozenBrushCache.Get(Color.FromArgb(6, 15, 23, 42)), IsHitTestVisible = false };
-            var s2 = new Rectangle { RadiusX = 28.5, RadiusY = 28.5, Margin = new Thickness(-4.5, -2, -4.5, -6), Fill = FrozenBrushCache.Get(Color.FromArgb(9, 15, 23, 42)), IsHitTestVisible = false };
-            var s3 = new Rectangle { RadiusX = 27, RadiusY = 27, Margin = new Thickness(-3, -1, -3, -4.5), Fill = FrozenBrushCache.Get(Color.FromArgb(12, 15, 23, 42)), IsHitTestVisible = false };
-            var s4 = new Rectangle { RadiusX = 25.5, RadiusY = 25.5, Margin = new Thickness(-1.5, -0.5, -1.5, -2.5), Fill = FrozenBrushCache.Get(Color.FromArgb(16, 15, 23, 42)), IsHitTestVisible = false };
+            var s1 = new Rectangle { RadiusX = 30, RadiusY = 30, Margin = new Thickness(-8, -2, -8, -11), Fill = FrozenBrushCache.Get(Color.FromArgb(5, 10, 15, 28)), IsHitTestVisible = false };
+            var s2 = new Rectangle { RadiusX = 28, RadiusY = 28, Margin = new Thickness(-5, -1, -5, -7), Fill = FrozenBrushCache.Get(Color.FromArgb(8, 10, 15, 28)), IsHitTestVisible = false };
+            var s3 = new Rectangle { RadiusX = 26, RadiusY = 26, Margin = new Thickness(-2.5, 0, -2.5, -4), Fill = FrozenBrushCache.Get(Color.FromArgb(10, 10, 15, 28)), IsHitTestVisible = false };
+            var s4 = new Rectangle { RadiusX = 24.5, RadiusY = 24.5, Margin = new Thickness(-1, 0, -1, -2), Fill = FrozenBrushCache.Get(Color.FromArgb(12, 10, 15, 28)), IsHitTestVisible = false };
             _shadowRings.Add(s1); _shadowRings.Add(s2); _shadowRings.Add(s3); _shadowRings.Add(s4);
             _shelfLayer.Children.Add(s1); _shelfLayer.Children.Add(s2); _shelfLayer.Children.Add(s3); _shelfLayer.Children.Add(s4);
 
@@ -4781,6 +4774,7 @@ namespace LucDockApp
                 if (_widgetsWin != null) { _widgetsWin.Close(); _widgetsWin = null; }
                 if (_shelfWin != null) { _shelfWin.Close(); _shelfWin = null; }
                 if (_visualizerWin != null) { _visualizerWin.Close(); _visualizerWin = null; }
+                if (_dockBackdrop != null) { _dockBackdrop.Close(); _dockBackdrop = null; }
             };
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 
@@ -4873,6 +4867,35 @@ namespace LucDockApp
             _pillOutline.Stroke = FrozenBrushCache.Get(oLine);
 
             if (_topBar != null) _topBar.ApplyPrefs(_prefs);
+            SyncDockGlassBackdrop();
+        }
+
+        private void SyncDockGlassBackdrop()
+        {
+            if (_selfHwnd == IntPtr.Zero || _shelfLayer == null || _prefs == null) return;
+            double pillW = (!double.IsNaN(_shelfLayer.Width) && _shelfLayer.Width > 20.0) ? _shelfLayer.Width : _restPillWidth;
+            double pillH = _shelfLayer.Height;
+            if (pillW <= 20.0 || pillH <= 16.0) return;
+
+            double dpiX = (_scaleX > 0.01) ? (1.0 / _scaleX) : 1.0;
+            double dpiY = (_scaleY > 0.01) ? (1.0 / _scaleY) : 1.0;
+
+            double dipX = Left + (Width - pillW) * 0.5;
+            double dipY = Top + (WindowHeight - BaseBottomMargin - pillH) + _stageTf.Y;
+            bool visible = IsVisible && !_isClickThrough && Opacity > 0.25 && dipY < (SystemParameters.PrimaryScreenHeight - 2.0);
+
+            if (_dockBackdrop == null)
+            {
+                if (!visible) return;
+                _dockBackdrop = new GlassBackdropWindow(true, true);
+            }
+
+            int pxX = (int)Math.Round(dipX * dpiX);
+            int pxY = (int)Math.Round(dipY * dpiY);
+            int pxW = (int)Math.Round(pillW * dpiX);
+            int pxH = (int)Math.Round(pillH * dpiY);
+            int pxR = (int)Math.Round(_prefs.CornerRadius * Math.Min(dpiX, dpiY));
+            _dockBackdrop.SyncPhysicalRect(_selfHwnd, pxX, pxY, pxW, pxH, pxR, _prefs.Theme, visible);
         }
 
         private void OnPrefsUpdatedFromUI()
@@ -8534,6 +8557,7 @@ namespace LucDockApp
                 Point p = _slots[i].IconElement.TranslatePoint(new Point(_effectiveIconSize * 0.5, _effectiveIconSize * 0.5), _dockStage);
                 _slots[i].RestCenterX = p.X;
             }
+            SyncDockGlassBackdrop();
         }
 
         private void WakeVSync()
@@ -9031,6 +9055,8 @@ namespace LucDockApp
                 RebuildDockVisuals();
                 return;
             }
+
+            SyncDockGlassBackdrop();
 
             Native.POINT cur;
             if (Native.GetCursorPos(out cur) && (cur.Y * _scaleY) >= SystemParameters.PrimaryScreenHeight - 56.0)
