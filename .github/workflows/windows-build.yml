@@ -83,10 +83,14 @@ jobs:
         run: |
           $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
           $wpf = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF'
-          & $csc /nologo /target:exe /platform:x64 /warn:4 /warnaserror /out:tests\UnitSmoke.exe /r:LucDock.exe "/r:$wpf\PresentationCore.dll" "/r:$wpf\WindowsBase.dll" tests\UnitSmoke.cs
+          & $csc /nologo /target:exe /platform:x64 /warn:4 /warnaserror /out:UnitSmoke.exe /r:LucDock.exe "/r:$wpf\PresentationCore.dll" "/r:$wpf\WindowsBase.dll" tests\UnitSmoke.cs
           if ($LASTEXITCODE -ne 0) { throw "UnitSmoke compilation failed ($LASTEXITCODE)" }
-          & .\tests\UnitSmoke.exe (Resolve-Path 'LucDock.exe').Path
-          if ($LASTEXITCODE -ne 0) { throw "UnitSmoke tests failed ($LASTEXITCODE)" }
+          try {
+            & .\UnitSmoke.exe (Resolve-Path 'LucDock.exe').Path
+            if ($LASTEXITCODE -ne 0) { throw "UnitSmoke tests failed ($LASTEXITCODE)" }
+          } finally {
+            Remove-Item -LiteralPath 'UnitSmoke.exe' -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Run PowerShell Script Regression Suite
         shell: powershell
