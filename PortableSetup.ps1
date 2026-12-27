@@ -9,7 +9,12 @@
 #     自动中文分类，把本机全部已装软件完整整理进启动台（零重复、零坏图标、零卸载项杂音）！
 #  4. 即时无重启隐藏原生桌面图标 + 默认开启全新「桌面文件专区」，开机零延迟自启！
 # ==============================================================================
-param([switch]$NoPrompt)
+param(
+    [switch]$NoPrompt,
+    [switch]$SkipExplorerTweaks,
+    [switch]$ReapplyOnly,
+    [switch]$ResetConfig
+)
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName PresentationFramework
 
@@ -19,15 +24,68 @@ $appsPath = Join-Path $here 'apps.json'
 $prefsPath = Join-Path $here 'prefs.json'
 $backupPath = Join-Path $here 'backup_local.json'
 
+function Show-SetupMessage {
+    param(
+        [string]$Message,
+        [string]$Title = "LucDock 安装提示",
+        [string]$Icon = "Information"
+    )
+    if ($NoPrompt) {
+        if ($Icon -eq 'Error') { Write-Error $Message } else { Write-Host $Message }
+    } else {
+        [System.Windows.MessageBox]::Show($Message, $Title, "OK", $Icon) | Out-Null
+    }
+}
+
 if (-not (Test-Path -LiteralPath $dockExe)) {
-    [System.Windows.MessageBox]::Show("找不到 LucDock.exe，请确保已完整解压整个压缩包后再运行。", "安装提示", "OK", "Error") | Out-Null
+    Show-SetupMessage -Message "找不到 LucDock.exe，请确保已完整解压整个压缩包后再运行。" -Title "安装提示" -Icon "Error"
     exit 1
 }
 
+if ($ReapplyOnly -and $ResetConfig) {
+    Show-SetupMessage -Message "参数冲突：-ReapplyOnly（仅重应用并保留配置）与 -ResetConfig（重置全部配置）互斥，不能同时传入。" -Title "参数错误" -Icon "Error"
+    exit 1
+}
+
+function Backup-JsonConfigVerified {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourcePath,
+        [Parameter(Mandatory = $true)][string]$BackupPath
+    )
+    if (-not (Test-Path -LiteralPath $SourcePath)) { return $true }
+    $srcInfo = Get-Item -LiteralPath $SourcePath -ErrorAction Stop
+    $srcRaw = [System.IO.File]::ReadAllText($SourcePath, [System.Text.Encoding]::UTF8)
+    $srcJsonValid = $false
+    try {
+        $null = $srcRaw | ConvertFrom-Json
+        $srcJsonValid = $true
+    } catch {}
+
+    Copy-Item -LiteralPath $SourcePath -Destination $BackupPath -Force -ErrorAction Stop
+    if (-not (Test-Path -LiteralPath $BackupPath)) {
+        throw "备份文件未创建: $BackupPath"
+    }
+    $bakInfo = Get-Item -LiteralPath $BackupPath -ErrorAction Stop
+    if ($bakInfo.Length -ne $srcInfo.Length) {
+        throw "备份文件大小校验失败（源=$($srcInfo.Length)B，备份=$($bakInfo.Length)B）: $BackupPath"
+    }
+    $bakRaw = [System.IO.File]::ReadAllText($BackupPath, [System.Text.Encoding]::UTF8)
+    if ($srcJsonValid) {
+        $null = $bakRaw | ConvertFrom-Json
+    }
+    return $true
+}
+
 if (-not $NoPrompt) {
+    $hasExistingCfg = (Test-Path -LiteralPath $appsPath) -or (Test-Path -LiteralPath $prefsPath)
+    $promptBody = if ($ReapplyOnly -or ($hasExistingCfg -and -not $ResetConfig)) {
+        "将重新应用 LucDock 美化设置、刷新开机自启路径并隐藏原生桌面图标：`r`n`r`n• 保留你现有的 apps.json 与 prefs.json 全部个性化配置（不会覆盖 Dock 顺序、自定义图标或语言设置）`r`n• 隐藏原生桌面图标并刷新开机自启计划任务`r`n• 如需重新全盘扫描软件并重置默认配置，请传入 -ResetConfig 参数`r`n`r`n是否立即继续？"
+    } else {
+        "将在当前电脑部署并全自动识别你的全部已装软件：`r`n`r`n• 直接识别你电脑里的全部桌面软件、微软商店应用与绿色程序（零预设名单）`r`n• 自动承接你原本固定在 Windows 任务栏的常用应用到底部 Dock`r`n• 隐藏原生桌面图标并开启「桌面文件专区」（零文件删除，已自动备份至 backup_local.json 随时可还原）`r`n• 调整资源管理器偏好（显示扩展名、紧凑模式、此电脑默认打开、居中任务栏及启动延迟优化；传 -SkipExplorerTweaks 可跳过）`r`n• 配置零延迟开机自启与全刷新率 VSync 自适应（60–360Hz+）`r`n`r`n是否立即开始？"
+    }
     $ans = [System.Windows.MessageBox]::Show(
-        "将在当前电脑部署并全自动识别你的全部已装软件：`r`n`r`n• 直接识别你电脑里的全部桌面软件、微软商店应用与绿色程序（零预设名单）`r`n• 自动承接你原本固定在 Windows 任务栏的常用应用到底部 Dock`r`n• 立即隐藏原生杂乱桌面图标，并开启「桌面文件专区」（零文件删除，随时可还原）`r`n• 配置零延迟开机自启与全刷新率 VSync 自适应（60–360Hz+）`r`n`r`n是否立即开始？",
-        "LucDock 新电脑一键安装",
+        $promptBody,
+        "LucDock 部署与美化设置",
         [System.Windows.MessageBoxButton]::YesNo,
         [System.Windows.MessageBoxImage]::Question
     )
@@ -47,6 +105,30 @@ public static class PortableWin32 {
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("shell32.dll")] public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
     [DllImport("shell32.dll")] public static extern int SHGetKnownFolderPath([MarshalAs(UnmanagedType.LPStruct)] Guid rfid, uint flags, IntPtr tok, out IntPtr ppsz);
+    [DllImport("shell32.dll")] public static extern uint SHAppBarMessage(uint dwMessage, ref APPBARDATA pData);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int left, top, right, bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct APPBARDATA {
+        public int cbSize;
+        public IntPtr hWnd;
+        public uint uCallbackMessage;
+        public uint uEdge;
+        public RECT rc;
+        public int lParam;
+    }
+
+    public static bool IsTaskbarAutoHide() {
+        try {
+            APPBARDATA abd = new APPBARDATA();
+            abd.cbSize = Marshal.SizeOf(typeof(APPBARDATA));
+            abd.hWnd = FindWindow("Shell_TrayWnd", null);
+            uint state = SHAppBarMessage(0x00000004, ref abd); // ABM_GETSTATE
+            return (state & 0x1) != 0; // ABS_AUTOHIDE
+        } catch { return false; }
+    }
 
     public static IntPtr FindDesktopDefView() {
         IntPtr progman = FindWindow("Progman", null);
@@ -97,24 +179,128 @@ public static class PortableWin32 {
 }
 '@
 
-# 1. 保存新电脑当前桌面设置快照（方便随时一键完整还原）
+# 1. 保存/迁移/增量补录本机原始桌面与任务栏快照
+#    - 情况 A（本机已有快照）：保留初始 HideIcons/TaskbarAutoHide；若之前跳过资源管理器偏好而本次首次启用，修改前补录真实原值
+#    - 情况 B（旧版无 ComputerName/UserName 快照）：绝不用当前已美化状态覆盖，保留原始字段并迁移补齐归属信息
+#    - 情况 C（明确属于其他电脑/用户的快照）：归档后重新捕获本机初始状态
 $advPath = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
 $serKey  = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize'
+$applyExplorerTweaks = (-not $SkipExplorerTweaks) -and (-not $ReapplyOnly)
 $advCur = Get-ItemProperty -LiteralPath $advPath -ErrorAction SilentlyContinue
 $hadSerKey = Test-Path -LiteralPath $serKey
 $serCur = if ($hadSerKey) { Get-ItemProperty -LiteralPath $serKey -ErrorAction SilentlyContinue } else { $null }
-if (-not (Test-Path -LiteralPath $backupPath)) {
-    $snapJson = @{
-        HideIcons          = if ($null -ne $advCur -and $null -ne $advCur.HideIcons) { [int]$advCur.HideIcons } else { 0 }
-        UseCompactMode     = if ($null -ne $advCur -and $null -ne $advCur.UseCompactMode) { [int]$advCur.UseCompactMode } else { 0 }
-        LaunchTo           = if ($null -ne $advCur -and $null -ne $advCur.LaunchTo) { [int]$advCur.LaunchTo } else { 0 }
-        HideFileExt        = if ($null -ne $advCur -and $null -ne $advCur.HideFileExt) { [int]$advCur.HideFileExt } else { 1 }
-        TaskbarAl          = if ($null -ne $advCur -and $null -ne $advCur.TaskbarAl) { [int]$advCur.TaskbarAl } else { 1 }
-        HadSerializeKey    = [bool]$hadSerKey
-        StartupDelayInMSec = if ($null -ne $serCur -and $null -ne $serCur.StartupDelayInMSec) { [int]$serCur.StartupDelayInMSec } else { $null }
-        WaitForIdleState   = if ($null -ne $serCur -and $null -ne $serCur.WaitForIdleState) { [int]$serCur.WaitForIdleState } else { $null }
+$utf8NoBomInit = New-Object System.Text.UTF8Encoding($false)
+
+$backupAction = 'create'
+$existingBak = $null
+if (Test-Path -LiteralPath $backupPath) {
+    try {
+        $existingBak = Get-Content -LiteralPath $backupPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -eq $existingBak) {
+            $backupAction = 'create'
+        } else {
+            $hasIdentity = ($existingBak.PSObject.Properties['ComputerName']) -and (-not [string]::IsNullOrWhiteSpace([string]$existingBak.ComputerName)) -and
+                           ($existingBak.PSObject.Properties['UserName']) -and (-not [string]::IsNullOrWhiteSpace([string]$existingBak.UserName))
+            if (-not $hasIdentity) {
+                $hasLegacyFields = ($existingBak.PSObject.Properties['HideIcons']) -or ($existingBak.PSObject.Properties['UseCompactMode']) -or ($existingBak.PSObject.Properties['TaskbarAl'])
+                if ($hasLegacyFields) {
+                    $backupAction = 'migrate_legacy'
+                } else {
+                    $backupAction = 'create'
+                }
+            } elseif (($existingBak.ComputerName -eq $env:COMPUTERNAME) -and ($existingBak.UserName -eq $env:USERNAME)) {
+                $backupAction = 'keep_or_upgrade'
+            } else {
+                Copy-Item -LiteralPath $backupPath -Destination (Join-Path $here 'backup_local.other_pc.json') -Force -ErrorAction SilentlyContinue
+                $backupAction = 'create'
+            }
+        }
+    } catch {
+        Copy-Item -LiteralPath $backupPath -Destination (Join-Path $here 'backup_local.corrupt.json') -Force -ErrorAction SilentlyContinue
+        $backupAction = 'create'
+    }
+}
+
+if ($backupAction -eq 'migrate_legacy') {
+    $legacyBakCopy = Join-Path $here 'backup_local.legacy.json'
+    if (-not (Test-Path -LiteralPath $legacyBakCopy)) {
+        Copy-Item -LiteralPath $backupPath -Destination $legacyBakCopy -Force -ErrorAction SilentlyContinue
+    }
+    $legacyAppliedTweaks = $true
+    if ($existingBak.PSObject.Properties['AppliedExplorerTweaks'] -and $null -ne $existingBak.AppliedExplorerTweaks) {
+        $legacyAppliedTweaks = [bool]$existingBak.AppliedExplorerTweaks
+    }
+    $migratedAppliedTweaks = $legacyAppliedTweaks -or $applyExplorerTweaks
+    $migratedTaskbarAutoHide = if ($existingBak.PSObject.Properties['TaskbarAutoHide'] -and $null -ne $existingBak.TaskbarAutoHide) {
+        [bool]$existingBak.TaskbarAutoHide
+    } else {
+        # 旧版快照未记录任务栏自动隐藏原值；绝不抓取当前已被旧版 LucDock 开启的自动隐藏状态
+        $false
+    }
+    $migrated = [ordered]@{
+        SchemaVersion         = 2
+        ComputerName          = $env:COMPUTERNAME
+        UserName              = $env:USERNAME
+        CapturedAtUtc         = (Get-Date).ToUniversalTime().ToString('o')
+        LegacyMigrated        = $true
+        AppliedExplorerTweaks = [bool]$migratedAppliedTweaks
+        TaskbarAutoHide       = [bool]$migratedTaskbarAutoHide
+        HideIcons             = if ($existingBak.PSObject.Properties['HideIcons'] -and $null -ne $existingBak.HideIcons) { [int]$existingBak.HideIcons } else { 0 }
+        UseCompactMode        = if ($existingBak.PSObject.Properties['UseCompactMode'] -and $null -ne $existingBak.UseCompactMode) { [int]$existingBak.UseCompactMode } elseif ($null -ne $advCur -and $null -ne $advCur.UseCompactMode) { [int]$advCur.UseCompactMode } else { 0 }
+        LaunchTo              = if ($existingBak.PSObject.Properties['LaunchTo'] -and $null -ne $existingBak.LaunchTo) { [int]$existingBak.LaunchTo } elseif ($null -ne $advCur -and $null -ne $advCur.LaunchTo) { [int]$advCur.LaunchTo } else { 0 }
+        HideFileExt           = if ($existingBak.PSObject.Properties['HideFileExt'] -and $null -ne $existingBak.HideFileExt) { [int]$existingBak.HideFileExt } elseif ($null -ne $advCur -and $null -ne $advCur.HideFileExt) { [int]$advCur.HideFileExt } else { 1 }
+        TaskbarAl             = if ($existingBak.PSObject.Properties['TaskbarAl'] -and $null -ne $existingBak.TaskbarAl) { [int]$existingBak.TaskbarAl } elseif ($null -ne $advCur -and $null -ne $advCur.TaskbarAl) { [int]$advCur.TaskbarAl } else { 1 }
+        HadSerializeKey       = if ($existingBak.PSObject.Properties['HadSerializeKey'] -and $null -ne $existingBak.HadSerializeKey) { [bool]$existingBak.HadSerializeKey } else { [bool]$hadSerKey }
+        StartupDelayInMSec    = if ($existingBak.PSObject.Properties['StartupDelayInMSec']) { $existingBak.StartupDelayInMSec } elseif ($null -ne $serCur -and $null -ne $serCur.StartupDelayInMSec) { [int]$serCur.StartupDelayInMSec } else { $null }
+        WaitForIdleState      = if ($existingBak.PSObject.Properties['WaitForIdleState']) { $existingBak.WaitForIdleState } elseif ($null -ne $serCur -and $null -ne $serCur.WaitForIdleState) { [int]$serCur.WaitForIdleState } else { $null }
+    }
+    [System.IO.File]::WriteAllText($backupPath, ($migrated | ConvertTo-Json), $utf8NoBomInit)
+} elseif ($backupAction -eq 'keep_or_upgrade') {
+    $prevAppliedTweaks = $true
+    if ($existingBak.PSObject.Properties['AppliedExplorerTweaks'] -and $null -ne $existingBak.AppliedExplorerTweaks) {
+        $prevAppliedTweaks = [bool]$existingBak.AppliedExplorerTweaks
+    }
+    # 之前跳过过资源管理器修改（AppliedExplorerTweaks=false），本次首次启用 -> 修改前补录真实原始字段并更新标记
+    if ($applyExplorerTweaks -and (-not $prevAppliedTweaks)) {
+        $upgraded = [ordered]@{
+            SchemaVersion         = 2
+            ComputerName          = [string]$existingBak.ComputerName
+            UserName              = [string]$existingBak.UserName
+            CapturedAtUtc         = if ($existingBak.PSObject.Properties['CapturedAtUtc'] -and $existingBak.CapturedAtUtc) { [string]$existingBak.CapturedAtUtc } else { (Get-Date).ToUniversalTime().ToString('o') }
+            TweaksCapturedAtUtc   = (Get-Date).ToUniversalTime().ToString('o')
+            LegacyMigrated        = if ($existingBak.PSObject.Properties['LegacyMigrated']) { [bool]$existingBak.LegacyMigrated } else { $false }
+            AppliedExplorerTweaks = $true
+            TaskbarAutoHide       = if ($existingBak.PSObject.Properties['TaskbarAutoHide'] -and $null -ne $existingBak.TaskbarAutoHide) { [bool]$existingBak.TaskbarAutoHide } else { $false }
+            HideIcons             = if ($existingBak.PSObject.Properties['HideIcons'] -and $null -ne $existingBak.HideIcons) { [int]$existingBak.HideIcons } else { 0 }
+            UseCompactMode        = if ($null -ne $advCur -and $null -ne $advCur.UseCompactMode) { [int]$advCur.UseCompactMode } else { 0 }
+            LaunchTo              = if ($null -ne $advCur -and $null -ne $advCur.LaunchTo) { [int]$advCur.LaunchTo } else { 0 }
+            HideFileExt           = if ($null -ne $advCur -and $null -ne $advCur.HideFileExt) { [int]$advCur.HideFileExt } else { 1 }
+            TaskbarAl             = if ($null -ne $advCur -and $null -ne $advCur.TaskbarAl) { [int]$advCur.TaskbarAl } else { 1 }
+            HadSerializeKey       = [bool]$hadSerKey
+            StartupDelayInMSec    = if ($null -ne $serCur -and $null -ne $serCur.StartupDelayInMSec) { [int]$serCur.StartupDelayInMSec } else { $null }
+            WaitForIdleState      = if ($null -ne $serCur -and $null -ne $serCur.WaitForIdleState) { [int]$serCur.WaitForIdleState } else { $null }
+        }
+        [System.IO.File]::WriteAllText($backupPath, ($upgraded | ConvertTo-Json), $utf8NoBomInit)
+    }
+} else {
+    $snapJson = [ordered]@{
+        SchemaVersion         = 2
+        ComputerName          = $env:COMPUTERNAME
+        UserName              = $env:USERNAME
+        CapturedAtUtc         = (Get-Date).ToUniversalTime().ToString('o')
+        LegacyMigrated        = $false
+        AppliedExplorerTweaks = [bool]$applyExplorerTweaks
+        TaskbarAutoHide       = [bool][PortableWin32]::IsTaskbarAutoHide()
+        HideIcons             = if ($null -ne $advCur -and $null -ne $advCur.HideIcons) { [int]$advCur.HideIcons } else { 0 }
+        UseCompactMode        = if ($null -ne $advCur -and $null -ne $advCur.UseCompactMode) { [int]$advCur.UseCompactMode } else { 0 }
+        LaunchTo              = if ($null -ne $advCur -and $null -ne $advCur.LaunchTo) { [int]$advCur.LaunchTo } else { 0 }
+        HideFileExt           = if ($null -ne $advCur -and $null -ne $advCur.HideFileExt) { [int]$advCur.HideFileExt } else { 1 }
+        TaskbarAl             = if ($null -ne $advCur -and $null -ne $advCur.TaskbarAl) { [int]$advCur.TaskbarAl } else { 1 }
+        HadSerializeKey       = [bool]$hadSerKey
+        StartupDelayInMSec    = if ($null -ne $serCur -and $null -ne $serCur.StartupDelayInMSec) { [int]$serCur.StartupDelayInMSec } else { $null }
+        WaitForIdleState      = if ($null -ne $serCur -and $null -ne $serCur.WaitForIdleState) { [int]$serCur.WaitForIdleState } else { $null }
     } | ConvertTo-Json
-    [System.IO.File]::WriteAllText($backupPath, $snapJson, (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText($backupPath, $snapJson, $utf8NoBomInit)
 }
 
 # 2. 停止旧实例并清理旧机器缓存（使用 -LiteralPath 兼容含方括号/空格目录名）
@@ -126,8 +312,13 @@ if (Test-Path -LiteralPath $cacheDir) {
 }
 
 # ==============================================================================
-# 3. 7 源全盘零预设自动应用发现引擎（直接识别这台电脑里安装的每一个真实软件！）
+# 3. 7 源全盘零预设自动应用发现引擎（仅首次安装或显式 -ResetConfig 时生成 apps.json）
 # ==============================================================================
+$shouldScanApps = (-not $ReapplyOnly) -and ($ResetConfig -or -not (Test-Path -LiteralPath $appsPath))
+$discovered = New-Object System.Collections.ArrayList
+$dockList = New-Object System.Collections.ArrayList
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+if ($shouldScanApps) {
 Write-Host "正在全盘扫描并自动识别本机已安装的全部软件..." -ForegroundColor Cyan
 
 # 仅过滤卸载器、运行库、驱动服务、系统诊断工具等非用户软件杂音
@@ -477,52 +668,52 @@ $newCfg = [PSCustomObject]@{
     Dock = @($dockList)
     Apps = @($appsList)
 }
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-[System.IO.File]::WriteAllText($appsPath, ($newCfg | ConvertTo-Json -Depth 6), $utf8NoBom)
-
-# 确保新电脑默认开启桌面文件专区（自适应右上角 + 单击打开）及农历节日显示（即使 prefs.json 缺失亦自动重建）
-try {
-    $pf = if (Test-Path -LiteralPath $prefsPath) {
-        Get-Content -LiteralPath $prefsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    } else {
-        [PSCustomObject]@{ TaskbarMode = 'hidden'; ShellMode = 'dockbar'; Theme = 'light'; IconSize = 46; MaxScale = 1.5; GlassOpacity = 0.88; CornerRadius = 24; BottomMargin = 14; SmartAutoHide = $true; ShowDynamicApps = $true }
+if ($ResetConfig -and (Test-Path -LiteralPath $appsPath)) {
+    try {
+        [void](Backup-JsonConfigVerified -SourcePath $appsPath -BackupPath (Join-Path $here 'apps.json.before_reset.bak'))
+    } catch {
+        Show-SetupMessage -Message "重置配置已中止：无法可靠备份现有 apps.json，原始配置未被修改。`r`n详情：$($_.Exception.Message)" -Title "重置中止" -Icon "Error"
+        exit 1
     }
-    if ($null -eq $pf) { $pf = [PSCustomObject]@{} }
-    $pf | Add-Member -NotePropertyName 'PrefsVersion' -NotePropertyValue 9 -Force
-    $pf | Add-Member -NotePropertyName 'ShellMode' -NotePropertyValue 'dockbar' -Force
-    $pf | Add-Member -NotePropertyName 'Language' -NotePropertyValue 'auto' -Force
-    $pf | Add-Member -NotePropertyName 'ShelfEnabled' -NotePropertyValue $true -Force
-    $pf | Add-Member -NotePropertyName 'ShelfSingleClickOpen' -NotePropertyValue $true -Force
-    $pf | Add-Member -NotePropertyName 'ShelfX' -NotePropertyValue -1 -Force
-    $pf | Add-Member -NotePropertyName 'ShelfY' -NotePropertyValue 44 -Force
-    $pf | Add-Member -NotePropertyName 'WidgetShowLunar' -NotePropertyValue $true -Force
-    $pf | Add-Member -NotePropertyName 'WidgetShowFestivals' -NotePropertyValue $true -Force
-    $pf | Add-Member -NotePropertyName 'WidgetShowNextFestival' -NotePropertyValue $true -Force
-    $pf | Add-Member -NotePropertyName 'CalendarShowLunar' -NotePropertyValue $true -Force
-    $pf | Add-Member -NotePropertyName 'CalendarShowFestivals' -NotePropertyValue $true -Force
-    [System.IO.File]::WriteAllText($prefsPath, ($pf | ConvertTo-Json -Depth 6), $utf8NoBom)
-} catch {}
+}
+[System.IO.File]::WriteAllText($appsPath, ($newCfg | ConvertTo-Json -Depth 6), $utf8NoBom)
+} else {
+    Write-Host "检测到已有 apps.json，保留用户全部 Dock 与启动台自定义配置。" -ForegroundColor Green
+}
 
-# 5. 应用极简系统偏好 + 即刻隐藏原生桌面图标（无需重启资源管理器即可立即消失！）
+# prefs.json 由 C# DockPrefs.CreateDefault() 唯一负责生成，彻底避免 PowerShell 与 C# 两套默认配置漂移：
+# - 已有 prefs.json 且非 -ResetConfig：原样保留用户全部配置
+# - 显式 -ResetConfig：必须先备份并通过大小+JSON校验，确认安全后才删除旧 prefs.json
+if ($ResetConfig -and (Test-Path -LiteralPath $prefsPath)) {
+    try {
+        [void](Backup-JsonConfigVerified -SourcePath $prefsPath -BackupPath (Join-Path $here 'prefs.json.before_reset.bak'))
+        Remove-Item -LiteralPath $prefsPath -Force -ErrorAction Stop
+    } catch {
+        Show-SetupMessage -Message "重置配置已中止：无法可靠备份或重置 prefs.json，原始配置已保留。`r`n详情：$($_.Exception.Message)" -Title "重置中止" -Icon "Error"
+        exit 1
+    }
+}
+
+# 5. 应用极简系统偏好 + 即刻隐藏原生桌面图标（-ReapplyOnly 或 -SkipExplorerTweaks 不修改资源管理器偏好）
 if (-not (Test-Path -LiteralPath $advPath)) { New-Item -Path $advPath -Force | Out-Null }
 Set-ItemProperty -LiteralPath $advPath -Name 'HideIcons' -Value 1 -Type DWord
-Set-ItemProperty -LiteralPath $advPath -Name 'UseCompactMode' -Value 1 -Type DWord
-Set-ItemProperty -LiteralPath $advPath -Name 'LaunchTo' -Value 1 -Type DWord
-Set-ItemProperty -LiteralPath $advPath -Name 'HideFileExt' -Value 0 -Type DWord
-Set-ItemProperty -LiteralPath $advPath -Name 'TaskbarAl' -Value 1 -Type DWord
+if ($applyExplorerTweaks) {
+    Set-ItemProperty -LiteralPath $advPath -Name 'UseCompactMode' -Value 1 -Type DWord
+    Set-ItemProperty -LiteralPath $advPath -Name 'LaunchTo' -Value 1 -Type DWord
+    Set-ItemProperty -LiteralPath $advPath -Name 'HideFileExt' -Value 0 -Type DWord
+    Set-ItemProperty -LiteralPath $advPath -Name 'TaskbarAl' -Value 1 -Type DWord
+}
 
 $hidOk = [PortableWin32]::SetDesktopIconsHidden($true)
 if (-not $hidOk) {
-    Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
-    if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
-    Start-Sleep -Milliseconds 800
-    [void][PortableWin32]::SetDesktopIconsHidden($true)
+    Write-Warning "未能即时刷新桌面图标可见性，已写入注册表，注销或重启资源管理器后生效。"
 }
 
-if (-not (Test-Path -LiteralPath $serKey)) { New-Item -Path $serKey -Force | Out-Null }
-Set-ItemProperty -LiteralPath $serKey -Name 'StartupDelayInMSec' -Value 0 -Type DWord
-Set-ItemProperty -LiteralPath $serKey -Name 'WaitForIdleState' -Value 0 -Type DWord
+if ($applyExplorerTweaks) {
+    if (-not (Test-Path -LiteralPath $serKey)) { New-Item -Path $serKey -Force | Out-Null }
+    Set-ItemProperty -LiteralPath $serKey -Name 'StartupDelayInMSec' -Value 0 -Type DWord
+    Set-ItemProperty -LiteralPath $serKey -Name 'WaitForIdleState' -Value 0 -Type DWord
+}
 
 # 6. 注册零延迟开机自启计划任务（若受组策略/服务禁用拦截，自动回退 HKCU\Run 自启）
 $taskName = 'LucDock_FastBoot'
@@ -563,9 +754,9 @@ if (-not (Get-Process -Name LucDock -ErrorAction SilentlyContinue)) {
     Start-Process -FilePath $dockExe -WorkingDirectory $here -ErrorAction SilentlyContinue | Out-Null
 }
 
-[System.Windows.MessageBox]::Show(
-    "部署完成！LucDock 已直接识别你本机的全部软件并启动：`r`n`r`n• 全盘直扫识别：共自动收录 $($discovered.Count) 款本机已装软件（零预设特定名单）`r`n• 底部 Dock：已无缝承接你原有任务栏常用应用，共 $($dockList.Count) 项`r`n• 桌面文件专区：已自动在右上角开启（原生杂乱图标已隐藏，随时可还原）`r`n• 显示自适应：$(if($dispInfo){$dispInfo}else{"VSync 全刷自适应"})（完美匹配 60–360 Hz+ 高刷）`r`n• 如需退出并还原，请双击「在新电脑一键卸载还原.bat」。",
-    "LucDock 部署完成",
-    [System.Windows.MessageBoxButton]::OK,
-    [System.Windows.MessageBoxImage]::Information
-) | Out-Null
+$summaryMsg = if ($shouldScanApps) {
+    "部署完成！LucDock 已直接识别你本机的全部软件并启动：`r`n`r`n• 全盘直扫识别：共自动收录 $($discovered.Count) 款本机已装软件（零预设特定名单）`r`n• 底部 Dock：已无缝承接你原有任务栏常用应用，共 $($dockList.Count) 项`r`n• 桌面文件专区：已自动在右上角开启（原生杂乱图标已隐藏，随时可还原）`r`n• 显示自适应：$(if($dispInfo){$dispInfo}else{"VSync 全刷自适应"})（完美匹配 60–360 Hz+ 高刷）`r`n• 如需退出并还原，请双击「在新电脑一键卸载还原.bat」。"
+} else {
+    "美化设置与自启动已重新应用并启动 LucDock：`r`n`r`n• 已有个性化配置已完整保留（apps.json / prefs.json 未被覆盖）`r`n• 开机自启路径与原生桌面图标隐藏状态已刷新`r`n• 显示自适应：$(if($dispInfo){$dispInfo}else{"VSync 全刷自适应"})`r`n• 如需彻底重置应用列表，请使用 -ResetConfig 参数运行脚本。"
+}
+Show-SetupMessage -Message $summaryMsg -Title "LucDock 部署完成" -Icon "Information"

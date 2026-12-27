@@ -223,7 +223,7 @@ namespace LucDockApp
                 WidgetVisualizerGain = 1.0,
                 WidgetVisualizerWidth = 360.0,
                 WidgetVisualizerHeight = 64.0,
-                MinimizeStartupWindows = true,
+                MinimizeStartupWindows = false,
 
                 ShelfEnabled = true,
                 ShelfX = -1,
@@ -473,23 +473,11 @@ namespace LucDockApp
             {
                 var ser = new JavaScriptSerializer();
                 string json = ser.Serialize(this);
-                string dir = System.IO.Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                    Directory.CreateDirectory(dir);
-                string tmpPath = path + ".tmp";
-                File.WriteAllText(tmpPath, json, Encoding.UTF8);
-                File.Copy(tmpPath, path, true);
-                try { File.Delete(tmpPath); } catch { }
+                Native.WriteAllTextAtomic(path, json, Encoding.UTF8);
                 SyncLiveSnapshot();
             }
             catch (Exception ex)
             {
-                try
-                {
-                    var ser = new JavaScriptSerializer();
-                    File.WriteAllText(path, ser.Serialize(this), Encoding.UTF8);
-                }
-                catch { }
                 DiagLog.Error("DockPrefs.Save", path, ex);
             }
         }
@@ -670,85 +658,6 @@ namespace LucDockApp
             catch { }
             return false;
         }
-
-        public static void ApplyRainmeterWidget(string widgetKey)
-        {
-            try
-            {
-                string rmExe = @"C:\Program Files\Rainmeter\Rainmeter.exe";
-                string rmIni = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Rainmeter\Rainmeter.ini");
-
-                var rmProcs = Process.GetProcessesByName("Rainmeter");
-                try
-                {
-                    foreach (var p in rmProcs)
-                    {
-                        try { p.Kill(); } catch { }
-                    }
-                }
-                finally
-                {
-                    foreach (var p in rmProcs)
-                    {
-                        if (p != null) { try { p.Dispose(); } catch { } }
-                    }
-                }
-
-                if (widgetKey == "off" || !File.Exists(rmExe)) return;
-
-                string docsDir = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-                string skinPath = System.IO.Path.Combine(string.IsNullOrEmpty(docsDir) ? @"C:\Users\Public\Documents" : docsDir, @"Rainmeter\Skins\");
-                string header = "[Rainmeter]\r\nSkinPath=" + skinPath + "\r\nLogging=0\r\nDisableVersionCheck=1\r\n\r\n";
-
-                string iniContent;
-                if (widgetKey == "editorial")
-                {
-                    iniContent = header +
-                        "[MinimalV1_Editorial]\r\nActive=1\r\nWindowX=48\r\nWindowY=52\r\nClickThrough=0\r\nDraggable=1\r\nSnapEdges=1\r\nKeepOnScreen=1\r\nAlwaysOnTop=-2\r\n";
-                }
-                else if (widgetKey == "rings")
-                {
-                    iniContent = header +
-                        "[MinimalV2_Rings]\r\nActive=1\r\nWindowX=48\r\nWindowY=52\r\nClickThrough=0\r\nDraggable=1\r\nSnapEdges=1\r\nKeepOnScreen=1\r\nAlwaysOnTop=-2\r\n";
-                }
-                else if (widgetKey == "swiss")
-                {
-                    iniContent = header +
-                        "[MinimalV3_Swiss]\r\nActive=1\r\nWindowX=48\r\nWindowY=52\r\nClickThrough=0\r\nDraggable=1\r\nSnapEdges=1\r\nKeepOnScreen=1\r\nAlwaysOnTop=-2\r\n";
-                }
-                else if (widgetKey == "wave")
-                {
-                    iniContent = header +
-                        "[MinimalV4_Wave]\r\nActive=1\r\nWindowX=48\r\nWindowY=52\r\nClickThrough=0\r\nDraggable=1\r\nSnapEdges=1\r\nKeepOnScreen=1\r\nAlwaysOnTop=-2\r\n";
-                }
-                else if (widgetKey == "analog")
-                {
-                    iniContent = header +
-                        "[MinimalV5_Analog]\r\nActive=1\r\nWindowX=48\r\nWindowY=52\r\nClickThrough=0\r\nDraggable=1\r\nSnapEdges=1\r\nKeepOnScreen=1\r\nAlwaysOnTop=-2\r\n";
-                }
-                else if (widgetKey == "lifepulse")
-                {
-                    iniContent = header +
-                        "[MinimalV6_LifePulse]\r\nActive=1\r\nWindowX=48\r\nWindowY=52\r\nClickThrough=0\r\nDraggable=1\r\nSnapEdges=1\r\nKeepOnScreen=1\r\nAlwaysOnTop=-2\r\n";
-                }
-                else if (widgetKey == "pills")
-                {
-                    iniContent = header +
-                        "[MinimalV7_Pills]\r\nActive=1\r\nWindowX=48\r\nWindowY=52\r\nClickThrough=0\r\nDraggable=1\r\nSnapEdges=1\r\nKeepOnScreen=1\r\nAlwaysOnTop=-2\r\n";
-                }
-                else // classic MinimalLight
-                {
-                    iniContent = header +
-                        "[MinimalLight\\Clock]\r\nActive=1\r\nWindowX=48\r\nWindowY=52\r\nClickThrough=0\r\nDraggable=1\r\nSnapEdges=1\r\nKeepOnScreen=1\r\nAlwaysOnTop=-2\r\n\r\n" +
-                        "[MinimalLight\\System]\r\nActive=1\r\nWindowX=48\r\nWindowY=188\r\nClickThrough=0\r\nDraggable=1\r\nSnapEdges=1\r\nKeepOnScreen=1\r\nAlwaysOnTop=-2\r\n";
-                }
-
-                Directory.CreateDirectory(System.IO.Path.GetDirectoryName(rmIni));
-                File.WriteAllText(rmIni, iniContent, Encoding.Unicode);
-                Process.Start(new ProcessStartInfo(rmExe) { WorkingDirectory = @"C:\Program Files\Rainmeter", UseShellExecute = true });
-            }
-            catch { }
-        }
     }
 
     public class FridgeMagnetNote
@@ -760,11 +669,7 @@ namespace LucDockApp
 
     public class StartHubWindow : Window
     {
-        [DllImport("user32.dll")]
-        private static extern short GetAsyncKeyState(int vKey);
 
-        [DllImport("user32.dll")]
-        private static extern bool GetCursorPos(out Native.POINT lpPoint);
 
         private readonly Grid _cardHost;
         private readonly TranslateTransform _slideTf;
@@ -782,8 +687,7 @@ namespace LucDockApp
         private readonly UniformGrid _magnetGrid;
         private readonly Border _magnetInputWrap;
         private readonly TextBox _magnetInputBox;
-        private readonly DispatcherTimer _outsideClickTimer;
-        private bool _wasBtnDown;
+        private readonly OutsideClickWatcher _outsideClickTimer;
         private DateTime _openedAtUtc = DateTime.UtcNow;
         private bool _closing;
 
@@ -1063,36 +967,18 @@ namespace LucDockApp
             PreviewKeyDown += (s, e) => { if (e.Key == Key.Escape) { e.Handled = true; CloseSmooth(); } };
             Deactivated += (s, e) => { if ((DateTime.UtcNow - _openedAtUtc).TotalMilliseconds > 180) CloseSmooth(); };
 
-            _outsideClickTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(20) };
-            _outsideClickTimer.Tick += (s, e) =>
-            {
-                if (_closing) return;
-                int mask = (ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02) | (ushort)GetAsyncKeyState(0x04);
-                bool anyDown = (mask & 0x8000) != 0;
-                bool anyClicked = (mask & 0x0001) != 0;
-                if (((anyDown && !_wasBtnDown) || anyClicked) && (DateTime.UtcNow - _openedAtUtc).TotalMilliseconds > 140)
-                {
-                    Native.POINT pt;
-                    if (GetCursorPos(out pt))
-                    {
-                        var src = PresentationSource.FromVisual(this);
-                        double sx = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M11 : 1.0;
-                        double sy = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M22 : 1.0;
-                        double x = pt.X * sx;
-                        double y = pt.Y * sy;
-                        if (!(x >= Left + 6 && x <= Left + ActualWidth - 6 && y >= Top + 6 && y <= Top + ActualHeight - 6))
-                            CloseSmooth();
-                    }
-                }
-                _wasBtnDown = anyDown;
-            };
+            _outsideClickTimer = new OutsideClickWatcher(
+                this,
+                () => _closing,
+                () => _openedAtUtc,
+                CloseSmooth,
+                140.0,
+                6.0);
             Closed += (s, e) => _outsideClickTimer.Stop();
 
             Loaded += (s, e) =>
             {
                 _openedAtUtc = DateTime.UtcNow;
-                int initMask = (ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02) | (ushort)GetAsyncKeyState(0x04);
-                _wasBtnDown = (initMask & 0x8000) != 0;
 
                 double sw = SystemParameters.PrimaryScreenWidth;
                 double w = ActualWidth > 10 ? ActualWidth : Width;
@@ -1132,9 +1018,9 @@ namespace LucDockApp
             try
             {
                 var ser = new JavaScriptSerializer();
-                File.WriteAllText(_fridgePath, ser.Serialize(_magnets), Encoding.UTF8);
+                Native.WriteAllTextAtomic(_fridgePath, ser.Serialize(_magnets), Encoding.UTF8);
             }
-            catch { }
+            catch (Exception ex) { DiagLog.Error("StartHub.SaveFridge", ex); }
         }
 
         private void RenderFridgeMagnets(bool animateFirst)
@@ -1629,6 +1515,16 @@ namespace LucDockApp
         }
     }
 
+    public enum PrefsChangeScope
+    {
+        All,
+        DockVisual,
+        Widgets,
+        Shelf,
+        Visualizer,
+        SaveOnly
+    }
+
     public class SettingsWindow : Window
     {
         private readonly AppsConfig _cfg;
@@ -1638,6 +1534,12 @@ namespace LucDockApp
         private readonly Action _onPrefsChanged;
         private readonly Action _onResetDefaults;
         private readonly Action _onExitKeepSettings;
+        private readonly Action<PrefsChangeScope, bool> _onScopedPrefsChanged;
+        private readonly DispatcherTimer _previewDebounceTimer;
+        private readonly DispatcherTimer _saveDebounceTimer;
+        private PrefsChangeScope _pendingPreviewScope = PrefsChangeScope.All;
+        private bool _hasPendingPreview;
+        private bool _hasPendingSave;
 
         private readonly List<Border> _navItems = new List<Border>();
         private readonly List<Border> _navPills = new List<Border>();
@@ -1668,7 +1570,8 @@ namespace LucDockApp
             Action onAppsChanged,
             Action onPrefsChanged,
             Action onResetDefaults,
-            Action onExitKeepSettings = null)
+            Action onExitKeepSettings = null,
+            Action<PrefsChangeScope, bool> onScopedPrefsChanged = null)
         {
             _cfg = cfg;
             _prefs = prefs;
@@ -1677,6 +1580,32 @@ namespace LucDockApp
             _onPrefsChanged = onPrefsChanged;
             _onResetDefaults = onResetDefaults;
             _onExitKeepSettings = onExitKeepSettings;
+            _onScopedPrefsChanged = onScopedPrefsChanged;
+
+            _previewDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(55) };
+            _previewDebounceTimer.Tick += (s, e) =>
+            {
+                _previewDebounceTimer.Stop();
+                if (!_hasPendingPreview) return;
+                PrefsChangeScope sc = _pendingPreviewScope;
+                _hasPendingPreview = false;
+                if (_onScopedPrefsChanged != null) _onScopedPrefsChanged(sc, false);
+                else if (_onPrefsChanged != null) _onPrefsChanged();
+            };
+
+            _saveDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+            _saveDebounceTimer.Tick += (s, e) =>
+            {
+                _saveDebounceTimer.Stop();
+                FlushPendingPrefsSave();
+            };
+
+            Closed += (s, e) =>
+            {
+                _previewDebounceTimer.Stop();
+                _saveDebounceTimer.Stop();
+                FlushPendingPrefsSave();
+            };
 
             Title = L10n.T("set_win_title");
             WindowStyle = WindowStyle.None;
@@ -2432,11 +2361,11 @@ namespace LucDockApp
                 v => { _prefs.TaskbarMode = v; FirePrefsChanged(); }));
 
             stack.Children.Add(BuildSectionHeader(L10n.T("t1_tuning"), 10));
-            stack.Children.Add(BuildSliderRow(L10n.T("t1_sl_icon"), 38, 58, _prefs.IconSize, v => Math.Round(v) + " px", v => { _prefs.IconSize = Math.Round(v); FirePrefsChanged(); }));
-            stack.Children.Add(BuildSliderRow(L10n.T("t1_sl_scale"), 1.0, 1.65, _prefs.MaxScale, v => v <= 1.02 ? L10n.T("t1_sl_scale_off") : string.Format("{0:0.00}×", v), v => { _prefs.MaxScale = Math.Round(v, 2); FirePrefsChanged(); }));
-            stack.Children.Add(BuildSliderRow(L10n.T("t1_sl_glass"), 0.45, 0.96, _prefs.GlassOpacity, v => Math.Round(v * 100) + "%", v => { _prefs.GlassOpacity = Math.Round(v, 2); FirePrefsChanged(); }));
-            stack.Children.Add(BuildSliderRow(L10n.T("t1_sl_rad"), 12, 28, _prefs.CornerRadius, v => Math.Round(v) + " px", v => { _prefs.CornerRadius = Math.Round(v); FirePrefsChanged(); }));
-            stack.Children.Add(BuildSliderRow(L10n.T("t1_sl_bot"), 6, 28, _prefs.BottomMargin, v => Math.Round(v) + " px", v => { _prefs.BottomMargin = Math.Round(v); FirePrefsChanged(); }));
+            stack.Children.Add(BuildSliderRow(L10n.T("t1_sl_icon"), 38, 58, _prefs.IconSize, v => Math.Round(v) + " px", v => { _prefs.IconSize = Math.Round(v); FirePrefsChangedScoped(PrefsChangeScope.DockVisual); }));
+            stack.Children.Add(BuildSliderRow(L10n.T("t1_sl_scale"), 1.0, 1.65, _prefs.MaxScale, v => v <= 1.02 ? L10n.T("t1_sl_scale_off") : string.Format("{0:0.00}×", v), v => { _prefs.MaxScale = Math.Round(v, 2); FirePrefsChangedScoped(PrefsChangeScope.DockVisual); }));
+            stack.Children.Add(BuildSliderRow(L10n.T("t1_sl_glass"), 0.45, 0.96, _prefs.GlassOpacity, v => Math.Round(v * 100) + "%", v => { _prefs.GlassOpacity = Math.Round(v, 2); FirePrefsChangedScoped(PrefsChangeScope.DockVisual); }));
+            stack.Children.Add(BuildSliderRow(L10n.T("t1_sl_rad"), 12, 28, _prefs.CornerRadius, v => Math.Round(v) + " px", v => { _prefs.CornerRadius = Math.Round(v); FirePrefsChangedScoped(PrefsChangeScope.DockVisual); }));
+            stack.Children.Add(BuildSliderRow(L10n.T("t1_sl_bot"), 6, 28, _prefs.BottomMargin, v => Math.Round(v) + " px", v => { _prefs.BottomMargin = Math.Round(v); FirePrefsChangedScoped(PrefsChangeScope.DockVisual); }));
 
             scroll.Content = stack;
             return scroll;
@@ -2651,8 +2580,8 @@ namespace LucDockApp
                 _prefs.WidgetStyle,
                 v => { _prefs.WidgetStyle = v; FirePrefsChanged(); }));
 
-            stack.Children.Add(BuildSliderRow(L10n.T("t2_sl_tfs"), 40, 96, _prefs.WidgetClockTimeSize, v => Math.Round(v) + " px", v => { _prefs.WidgetClockTimeSize = Math.Round(v); FirePrefsChanged(); }));
-            stack.Children.Add(BuildSliderRow(L10n.T("t2_sl_sfs"), 10, 22, _prefs.WidgetClockSubSize, v => string.Format("{0:0.0} px", v), v => { _prefs.WidgetClockSubSize = Math.Round(v, 1); FirePrefsChanged(); }));
+            stack.Children.Add(BuildSliderRow(L10n.T("t2_sl_tfs"), 40, 96, _prefs.WidgetClockTimeSize, v => Math.Round(v) + " px", v => { _prefs.WidgetClockTimeSize = Math.Round(v); FirePrefsChangedScoped(PrefsChangeScope.Widgets); }));
+            stack.Children.Add(BuildSliderRow(L10n.T("t2_sl_sfs"), 10, 22, _prefs.WidgetClockSubSize, v => string.Format("{0:0.0} px", v), v => { _prefs.WidgetClockSubSize = Math.Round(v, 1); FirePrefsChangedScoped(PrefsChangeScope.Widgets); }));
 
             var clockDetailRow = new UniformGrid { Rows = 1, Columns = 3, Margin = new Thickness(-3, 0, -3, 8) };
             clockDetailRow.Children.Add(BuildCompactToggleTile(L10n.T("t2_tg_greet"), _prefs.WidgetShowGreeting, v => { _prefs.WidgetShowGreeting = v; FirePrefsChanged(); }));
@@ -2747,7 +2676,7 @@ namespace LucDockApp
                 },
                 _prefs.WidgetLyricsFont,
                 v => { _prefs.WidgetLyricsFont = v; FirePrefsChanged(); }));
-            stack.Children.Add(BuildSliderRow(L10n.T("t2_sl_lyfs"), 12, 20, _prefs.WidgetLyricsFontSize, v => string.Format("{0:0.0} px", v), v => { _prefs.WidgetLyricsFontSize = Math.Round(v, 1); FirePrefsChanged(); }));
+            stack.Children.Add(BuildSliderRow(L10n.T("t2_sl_lyfs"), 12, 20, _prefs.WidgetLyricsFontSize, v => string.Format("{0:0.0} px", v), v => { _prefs.WidgetLyricsFontSize = Math.Round(v, 1); FirePrefsChangedScoped(PrefsChangeScope.Widgets); }));
 
             stack.Children.Add(BuildSectionHeader(L10n.T("t2_vis_hdr"), 6));
             stack.Children.Add(BuildChoiceGroup(
@@ -2758,13 +2687,13 @@ namespace LucDockApp
                 },
                 _prefs.WidgetVisualizerStyle,
                 v => { _prefs.WidgetVisualizerStyle = v; FirePrefsChanged(); }));
-            stack.Children.Add(BuildSliderRow(L10n.T("t2_sl_vgain"), 0.5, 1.8, _prefs.WidgetVisualizerGain, v => string.Format("{0:0.0}×", v), v => { _prefs.WidgetVisualizerGain = Math.Round(v, 1); FirePrefsChanged(); }));
-            stack.Children.Add(BuildSliderRow(L10n.T("t2_sl_vw"), 180, 960, _prefs.WidgetVisualizerWidth, v => Math.Round(v) + " px", v => { _prefs.WidgetVisualizerWidth = Math.Round(v); FirePrefsChanged(); }));
-            stack.Children.Add(BuildSliderRow(L10n.T("t2_sl_vh"), 36, 140, _prefs.WidgetVisualizerHeight, v => Math.Round(v) + " px", v => { _prefs.WidgetVisualizerHeight = Math.Round(v); FirePrefsChanged(); }));
+            stack.Children.Add(BuildSliderRow(L10n.T("t2_sl_vgain"), 0.5, 1.8, _prefs.WidgetVisualizerGain, v => string.Format("{0:0.0}×", v), v => { _prefs.WidgetVisualizerGain = Math.Round(v, 1); FirePrefsChangedScoped(PrefsChangeScope.Visualizer); }));
+            stack.Children.Add(BuildSliderRow(L10n.T("t2_sl_vw"), 180, 960, _prefs.WidgetVisualizerWidth, v => Math.Round(v) + " px", v => { _prefs.WidgetVisualizerWidth = Math.Round(v); FirePrefsChangedScoped(PrefsChangeScope.Visualizer); }));
+            stack.Children.Add(BuildSliderRow(L10n.T("t2_sl_vh"), 36, 140, _prefs.WidgetVisualizerHeight, v => Math.Round(v) + " px", v => { _prefs.WidgetVisualizerHeight = Math.Round(v); FirePrefsChangedScoped(PrefsChangeScope.Visualizer); }));
 
             // Group 4: Global Scale, Countdown & Position
             stack.Children.Add(BuildSectionHeader(L10n.T("t2_s4"), 8));
-            stack.Children.Add(BuildSliderRow(L10n.T("t2_sl_wscale"), 0.75, 1.35, _prefs.WidgetScale, v => string.Format("{0:0.00}×", v), v => { _prefs.WidgetScale = Math.Round(v, 2); FirePrefsChanged(); }));
+            stack.Children.Add(BuildSliderRow(L10n.T("t2_sl_wscale"), 0.75, 1.35, _prefs.WidgetScale, v => string.Format("{0:0.00}×", v), v => { _prefs.WidgetScale = Math.Round(v, 2); FirePrefsChangedScoped(PrefsChangeScope.Widgets); }));
 
             var cdCard = new Border
             {
@@ -3059,9 +2988,9 @@ namespace LucDockApp
                 _prefs.ShelfSortBy,
                 v => { _prefs.ShelfSortBy = v; FirePrefsChanged(); }));
 
-            stack.Children.Add(BuildSliderRow(L10n.T("t3_sl_card"), 68, 124, _prefs.ShelfTileSize, v => Math.Round(v) + " px", v => { _prefs.ShelfTileSize = Math.Round(v); FirePrefsChanged(); }));
-            stack.Children.Add(BuildSliderRow(L10n.T("t3_sl_cols"), 2, 6, _prefs.ShelfColumns, v => L10n.F("t3_col_unit", Math.Round(v)), v => { _prefs.ShelfColumns = (int)Math.Round(v); FirePrefsChanged(); }));
-            stack.Children.Add(BuildSliderRow(L10n.T("t3_sl_maxh"), 220, 760, _prefs.ShelfMaxHeight, v => Math.Round(v) + " px", v => { _prefs.ShelfMaxHeight = Math.Round(v); FirePrefsChanged(); }));
+            stack.Children.Add(BuildSliderRow(L10n.T("t3_sl_card"), 68, 124, _prefs.ShelfTileSize, v => Math.Round(v) + " px", v => { _prefs.ShelfTileSize = Math.Round(v); FirePrefsChangedScoped(PrefsChangeScope.Shelf); }));
+            stack.Children.Add(BuildSliderRow(L10n.T("t3_sl_cols"), 2, 6, _prefs.ShelfColumns, v => L10n.F("t3_col_unit", Math.Round(v)), v => { _prefs.ShelfColumns = (int)Math.Round(v); FirePrefsChangedScoped(PrefsChangeScope.Shelf); }));
+            stack.Children.Add(BuildSliderRow(L10n.T("t3_sl_maxh"), 220, 760, _prefs.ShelfMaxHeight, v => Math.Round(v) + " px", v => { _prefs.ShelfMaxHeight = Math.Round(v); FirePrefsChangedScoped(PrefsChangeScope.Shelf); }));
 
             stack.Children.Add(BuildSectionHeader(L10n.T("t3_s4"), 10));
             string curFolder = string.IsNullOrWhiteSpace(_prefs.ShelfCustomPath)
@@ -3247,6 +3176,19 @@ namespace LucDockApp
                         MessageBox.Show(this, L10n.T("dlg_patch_missing"), L10n.T("t4_patch_title"), MessageBoxButton.OK, MessageBoxImage.Warning);
                         return;
                     }
+                    if (dlg.FileName.IndexOf('"') >= 0 || dlg.FileName.IndexOf('\r') >= 0 || dlg.FileName.IndexOf('\n') >= 0)
+                    {
+                        MessageBox.Show(this, "Invalid patch file path.", L10n.T("t4_patch_title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                        return;
+                    }
+                    bool hasSidecarSha = File.Exists(dlg.FileName + ".sha256");
+                    string shaNotice = hasSidecarSha ? L10n.T("dlg_patch_sha_ok") : L10n.T("dlg_patch_sha_none");
+                    if (MessageBox.Show(this,
+                        L10n.F("dlg_patch_confirm", System.IO.Path.GetFileName(dlg.FileName), shaNotice),
+                        L10n.T("t4_patch_title"), MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+                    {
+                        return;
+                    }
                     try
                     {
                         Process.Start(new ProcessStartInfo("powershell.exe",
@@ -3255,7 +3197,7 @@ namespace LucDockApp
                             UseShellExecute = true
                         });
                     }
-                    catch { }
+                    catch (Exception ex) { DiagLog.Error("SettingsPatch", ex); }
                 }
             };
             DockPanel.SetDock(patchBtn, Dock.Right);
@@ -3359,16 +3301,32 @@ namespace LucDockApp
             {
                 try
                 {
-                    string ps1 = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ApplyBeautify.ps1");
+                    if (MessageBox.Show(this,
+                        L10n.T("dlg_apply_confirm"),
+                        L10n.T("t4_apply_title"), MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+                    {
+                        return;
+                    }
+                    FlushPendingPrefsSave();
+                    string dir = AppDomain.CurrentDomain.BaseDirectory;
+                    string ps1 = System.IO.Path.Combine(dir, "PortableSetup.ps1");
+                    if (!File.Exists(ps1)) ps1 = System.IO.Path.Combine(dir, "ApplyBeautify.ps1");
                     if (File.Exists(ps1))
                     {
-                        Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + ps1 + "\"")
+                        string args = ps1.EndsWith("PortableSetup.ps1", StringComparison.OrdinalIgnoreCase)
+                            ? ("-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + "\" -NoPrompt -ReapplyOnly")
+                            : ("-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + "\"");
+                        Process.Start(new ProcessStartInfo("powershell.exe", args)
                         {
                             UseShellExecute = true
                         });
                     }
+                    else
+                    {
+                        MessageBox.Show(this, "PortableSetup.ps1 not found in: " + dir, L10n.T("t4_apply_title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                    }
                 }
-                catch { }
+                catch (Exception ex) { DiagLog.Error("SettingsApply", ex); }
             };
             DockPanel.SetDock(applyBtn, Dock.Right);
 
@@ -3434,16 +3392,31 @@ namespace LucDockApp
             {
                 try
                 {
-                    string ps1 = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "RestoreAll.ps1");
+                    if (MessageBox.Show(this,
+                        L10n.T("dlg_restore_confirm"),
+                        L10n.T("t4_restore_title"), MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+                    {
+                        return;
+                    }
+                    string dir = AppDomain.CurrentDomain.BaseDirectory;
+                    string ps1 = System.IO.Path.Combine(dir, "PortableRestore.ps1");
+                    if (!File.Exists(ps1)) ps1 = System.IO.Path.Combine(dir, "RestoreAll.ps1");
                     if (File.Exists(ps1))
                     {
-                        Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + ps1 + "\"")
+                        string args = ps1.EndsWith("PortableRestore.ps1", StringComparison.OrdinalIgnoreCase)
+                            ? ("-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + "\" -NoConfirm")
+                            : ("-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + "\"");
+                        Process.Start(new ProcessStartInfo("powershell.exe", args)
                         {
                             UseShellExecute = true
                         });
                     }
+                    else
+                    {
+                        MessageBox.Show(this, "PortableRestore.ps1 not found in: " + dir, L10n.T("t4_restore_title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                    }
                 }
-                catch { }
+                catch (Exception ex) { DiagLog.Error("SettingsRestore", ex); }
             };
             DockPanel.SetDock(restoreBtn, Dock.Right);
 
@@ -3462,7 +3435,43 @@ namespace LucDockApp
 
         private void FirePrefsChanged()
         {
+            _previewDebounceTimer.Stop();
+            _saveDebounceTimer.Stop();
+            _hasPendingPreview = false;
+            _hasPendingSave = false;
             if (_onPrefsChanged != null) _onPrefsChanged();
+        }
+
+        private void FirePrefsChangedScoped(PrefsChangeScope scope)
+        {
+            if (_onScopedPrefsChanged == null)
+            {
+                FirePrefsChanged();
+                return;
+            }
+            if (_hasPendingPreview && _pendingPreviewScope != scope)
+                _pendingPreviewScope = PrefsChangeScope.All;
+            else
+                _pendingPreviewScope = scope;
+            _hasPendingPreview = true;
+            _hasPendingSave = true;
+
+            _previewDebounceTimer.Stop();
+            _previewDebounceTimer.Start();
+            _saveDebounceTimer.Stop();
+            _saveDebounceTimer.Start();
+        }
+
+        private void FlushPendingPrefsSave()
+        {
+            if (!_hasPendingSave) return;
+            _hasPendingSave = false;
+            PrefsChangeScope sc = _hasPendingPreview ? _pendingPreviewScope : PrefsChangeScope.SaveOnly;
+            _hasPendingPreview = false;
+            if (_onScopedPrefsChanged != null)
+                _onScopedPrefsChanged(sc, true);
+            else if (_onPrefsChanged != null)
+                _onPrefsChanged();
         }
 
         // ================= WINDOWS 11 FLUENT 2 COMPONENT BUILDERS =================

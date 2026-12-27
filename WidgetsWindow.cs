@@ -27,8 +27,139 @@ namespace LucDockApp
 {
     public class TodoItem
     {
+        public string Id { get; set; }
         public string Text { get; set; }
         public bool Done { get; set; }
+    }
+
+    public static class TodoStore
+    {
+        private static readonly object _lock = new object();
+        private static string _loadedPath;
+        private static List<TodoItem> _items;
+        public static event Action Changed;
+
+        private static string EnsureId(string id)
+        {
+            return string.IsNullOrWhiteSpace(id) ? Guid.NewGuid().ToString("N") : id;
+        }
+
+        private static List<TodoItem> CloneList(List<TodoItem> src)
+        {
+            var copy = new List<TodoItem>();
+            if (src == null) return copy;
+            for (int i = 0; i < src.Count; i++)
+            {
+                var it = src[i];
+                if (it != null)
+                {
+                    copy.Add(new TodoItem
+                    {
+                        Id = EnsureId(it.Id),
+                        Text = it.Text ?? "",
+                        Done = it.Done
+                    });
+                }
+            }
+            return copy;
+        }
+
+        private static void EnsureLoadedLocked(string path, bool createDefaultsIfMissing)
+        {
+            if (_items != null && string.Equals(_loadedPath, path, StringComparison.OrdinalIgnoreCase))
+                return;
+            _loadedPath = path;
+            bool fileExisted = !string.IsNullOrEmpty(path) && File.Exists(path);
+            try
+            {
+                if (fileExisted)
+                {
+                    var ser = new JavaScriptSerializer();
+                    var list = ser.Deserialize<List<TodoItem>>(File.ReadAllText(path, Encoding.UTF8));
+                    if (list != null)
+                    {
+                        _items = CloneList(list);
+                        return;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                DiagLog.Error("TodoStore.Load", path, ex);
+            }
+
+            // Preserve corrupt/unreadable todos.json before falling back so subsequent saves never wipe recoverable data
+            if (fileExisted)
+            {
+                try
+                {
+                    var fi = new FileInfo(path);
+                    if (fi.Exists && fi.Length > 0)
+                    {
+                        string bak = path + ".corrupt." + DateTime.UtcNow.ToString("yyyyMMddHHmmss") + ".bak";
+                        File.Copy(path, bak, true);
+                        DiagLog.Warn("TodoStore.BackupCorrupt", "Backed up unreadable todos file to " + bak);
+                    }
+                }
+                catch (Exception ex) { DiagLog.Error("TodoStore.BackupCorrupt", path, ex); }
+            }
+
+            if (createDefaultsIfMissing)
+            {
+                _items = new List<TodoItem>
+                {
+                    new TodoItem { Id = Guid.NewGuid().ToString("N"), Text = L10n.T("w_todo_def1"), Done = false },
+                    new TodoItem { Id = Guid.NewGuid().ToString("N"), Text = L10n.T("w_todo_def2"), Done = false }
+                };
+            }
+            else
+            {
+                _items = new List<TodoItem>();
+            }
+        }
+
+        public static List<TodoItem> GetSnapshot(string path, bool createDefaultsIfMissing)
+        {
+            lock (_lock)
+            {
+                EnsureLoadedLocked(path, createDefaultsIfMissing);
+                return CloneList(_items);
+            }
+        }
+
+        public static bool Mutate(string path, bool createDefaultsIfMissing, Action<List<TodoItem>> mutator)
+        {
+            if (mutator == null) return false;
+            lock (_lock)
+            {
+                EnsureLoadedLocked(path, createDefaultsIfMissing);
+                var candidate = CloneList(_items);
+                mutator(candidate);
+                for (int i = 0; i < candidate.Count; i++)
+                {
+                    if (candidate[i] != null)
+                        candidate[i].Id = EnsureId(candidate[i].Id);
+                }
+                try
+                {
+                    if (!string.IsNullOrEmpty(path))
+                    {
+                        var ser = new JavaScriptSerializer();
+                        Native.WriteAllTextAtomic(path, ser.Serialize(candidate), Encoding.UTF8);
+                        DockPrefs.SyncLiveSnapshot();
+                    }
+                    _items = candidate;
+                }
+                catch (Exception ex)
+                {
+                    DiagLog.Error("TodoStore.Save", path, ex);
+                    return false;
+                }
+            }
+            var handler = Changed;
+            if (handler != null) handler();
+            return true;
+        }
     }
 
     public class MediaSessionInfo
@@ -691,6 +822,7 @@ namespace LucDockApp
         private static string _lastArtKey = "";
         private static BitmapSource _lastArtBmp;
         private static readonly object _webArtLock = new object();
+        private const int MaxWebArtCacheEntries = 128;
         private static readonly Dictionary<string, BitmapSource> _webArtCache = new Dictionary<string, BitmapSource>(StringComparer.OrdinalIgnoreCase);
         private static readonly HashSet<string> _webArtInFlight = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -731,6 +863,7 @@ namespace LucDockApp
                 catch { }
                 lock (_webArtLock)
                 {
+                    if (_webArtCache.Count >= MaxWebArtCacheEntries) _webArtCache.Clear();
                     _webArtCache[key] = bmp; // caches null too so missing tracks don't re-fetch every second
                     _webArtInFlight.Remove(key);
                 }
@@ -2561,6 +2694,14 @@ namespace LucDockApp
             });
         }
 
+        public static void DisposeAll()
+        {
+            lock (_lock)
+            {
+                DisposeCountersLocked();
+            }
+        }
+
         private static void DisposeCountersLocked()
         {
             if (_counters == null) return;
@@ -2594,16 +2735,24 @@ namespace LucDockApp
 
     internal static class WeatherService
     {
+        private const int MaxWeatherCacheEntries = 32;
         private static readonly object _cacheLock = new object();
         private static readonly Dictionary<string, WeatherData> _cache = new Dictionary<string, WeatherData>(StringComparer.OrdinalIgnoreCase);
 
         static WeatherService()
         {
-            try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072 | SecurityProtocolType.Tls12; } catch { }
+            try
+            {
+                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072 | SecurityProtocolType.Tls12;
+                if (ServicePointManager.DefaultConnectionLimit < 16) ServicePointManager.DefaultConnectionLimit = 16;
+                ServicePointManager.Expect100Continue = false;
+            }
+            catch { }
         }
 
         public static WeatherData GetCached(bool autoDetect, string manualCity)
         {
+            if (!autoDetect && string.IsNullOrWhiteSpace(manualCity)) return null;
             string key = BuildKey(autoDetect, manualCity);
             lock (_cacheLock)
             {
@@ -2616,6 +2765,13 @@ namespace LucDockApp
 
         public static void FetchAsync(bool autoDetect, string manualCity, bool forceRefresh, Action<WeatherData> onDone)
         {
+            if (!autoDetect && string.IsNullOrWhiteSpace(manualCity))
+            {
+                if (onDone != null)
+                    onDone(new WeatherData { Ok = false, City = L10n.T("w_weather_need_city") });
+                return;
+            }
+
             string key = BuildKey(autoDetect, manualCity);
             if (!forceRefresh)
             {
@@ -2633,15 +2789,22 @@ namespace LucDockApp
                 if (data != null && data.Ok)
                 {
                     data.FetchedUtc = DateTime.UtcNow;
-                    lock (_cacheLock) { _cache[key] = data; }
+                    lock (_cacheLock)
+                    {
+                        if (_cache.Count >= MaxWeatherCacheEntries) _cache.Clear();
+                        _cache[key] = data;
+                    }
                 }
                 if (onDone != null) onDone(data);
             });
         }
 
-        private static string BuildKey(bool autoDetect, string manualCity)
+        internal static string BuildKey(bool autoDetect, string manualCity)
         {
-            string c = (autoDetect || string.IsNullOrWhiteSpace(manualCity)) ? "__AUTO__" : manualCity.Trim().ToLowerInvariant();
+            string c;
+            if (autoDetect) c = "__AUTO__";
+            else if (string.IsNullOrWhiteSpace(manualCity)) c = "__UNSET__";
+            else c = "city:" + manualCity.Trim().ToLowerInvariant();
             return c + "|" + (L10n.CurrentCode ?? "zh-CN");
         }
 
@@ -2650,6 +2813,8 @@ namespace LucDockApp
             var req = (HttpWebRequest)WebRequest.Create(url);
             req.Timeout = timeoutMs;
             req.ReadWriteTimeout = timeoutMs;
+            req.KeepAlive = true;
+            req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
             req.UserAgent = "LucDock/4.0 (Windows NT 10.0)";
             using (var resp = (HttpWebResponse)req.GetResponse())
             using (var st = resp.GetResponseStream())
@@ -2677,7 +2842,11 @@ namespace LucDockApp
             bool hasCoords = false;
             string cityName = (manualCity ?? "").Trim();
 
-            // 1. Resolve coordinates (Manual city via Open-Meteo Geocoding OR Auto IP lookup)
+            // 1. Resolve coordinates (Manual city via Open-Meteo Geocoding OR Auto IP lookup ONLY when autoDetect is enabled)
+            if (!autoDetect && string.IsNullOrWhiteSpace(cityName))
+            {
+                return new WeatherData { Ok = false, City = L10n.T("w_weather_need_city") };
+            }
             if (!autoDetect && !string.IsNullOrWhiteSpace(cityName))
             {
                 try
@@ -2706,36 +2875,19 @@ namespace LucDockApp
             }
             else
             {
-                // Auto-detect city via fast IP geolocation (try ip-api.com first, then ipwho.is)
+                // Auto-detect city via HTTPS IP geolocation only (avoid plaintext HTTP endpoints)
                 try
                 {
-                    string ipLang = (L10n.CurrentCode ?? "zh-CN").Equals("zh-CN", StringComparison.OrdinalIgnoreCase) ? "zh-CN" : "en";
-                    var ipObj = ser.DeserializeObject(HttpGetJson("http://ip-api.com/json/?fields=status,city,lat,lon&lang=" + ipLang, 4000)) as Dictionary<string, object>;
-                    if (ipObj != null && ipObj.ContainsKey("status") && string.Equals(Convert.ToString(ipObj["status"]), "success", StringComparison.OrdinalIgnoreCase))
+                    var ipObj = ser.DeserializeObject(HttpGetJson("https://ipwho.is/", 4500)) as Dictionary<string, object>;
+                    if (ipObj != null && ipObj.ContainsKey("latitude") && ipObj.ContainsKey("longitude"))
                     {
-                        lat = AsDouble(ipObj["lat"]);
-                        lon = AsDouble(ipObj["lon"]);
-                        cityName = Convert.ToString(ipObj["city"]) ?? "";
+                        lat = AsDouble(ipObj["latitude"]);
+                        lon = AsDouble(ipObj["longitude"]);
+                        cityName = ipObj.ContainsKey("city") ? Convert.ToString(ipObj["city"]) : "";
                         hasCoords = true;
                     }
                 }
-                catch { }
-
-                if (!hasCoords)
-                {
-                    try
-                    {
-                        var ipObj2 = ser.DeserializeObject(HttpGetJson("https://ipwho.is/", 4500)) as Dictionary<string, object>;
-                        if (ipObj2 != null && ipObj2.ContainsKey("latitude") && ipObj2.ContainsKey("longitude"))
-                        {
-                            lat = AsDouble(ipObj2["latitude"]);
-                            lon = AsDouble(ipObj2["longitude"]);
-                            cityName = ipObj2.ContainsKey("city") ? Convert.ToString(ipObj2["city"]) : "";
-                            hasCoords = true;
-                        }
-                    }
-                    catch { }
-                }
+                catch (Exception ex) { DiagLog.Error("WeatherGeo", ex); }
             }
 
             // 2. Fetch live weather from Open-Meteo (accurate, zero API key, global + China friendly)
@@ -2785,10 +2937,12 @@ namespace LucDockApp
                 catch { }
             }
 
-            // 3. Fallback: wttr.in JSON API (handles both auto IP and city names directly!)
+            // 3. Fallback: wttr.in JSON API (never trigger IP geolocation when autoDetect is disabled and city is empty)
+            if (!autoDetect && string.IsNullOrWhiteSpace(manualCity))
+                return new WeatherData { Ok = false, City = L10n.T("w_weather_need_city") };
             try
             {
-                string q = (autoDetect || string.IsNullOrWhiteSpace(manualCity)) ? "" : Uri.EscapeDataString(manualCity.Trim());
+                string q = autoDetect ? "" : Uri.EscapeDataString(manualCity.Trim());
                 string wUrl = "https://wttr.in/" + q + "?format=j1";
                 var wObj = ser.DeserializeObject(HttpGetJson(wUrl, 6000)) as Dictionary<string, object>;
                 if (wObj != null && wObj.ContainsKey("current_condition"))
@@ -3034,6 +3188,7 @@ namespace LucDockApp
         private TextBlock _weatherHumText;
         private TextBlock _weatherWindText;
         private DateTime _lastWeatherRefreshUtc = DateTime.MinValue;
+        private int _weatherReqSeq;
 
         public bool IsAnyWidgetActive
         {
@@ -3073,6 +3228,8 @@ namespace LucDockApp
 
         // Todo state
         private List<TodoItem> _todos = new List<TodoItem>();
+        private FontFamily _todoFont;
+        private Brush _todoMainBr, _todoSubBr, _todoSubtleBr;
         private StackPanel _todoItemsHost;
         private TextBlock _todoBadgeText;
         private TextBlock _todoProgressText;
@@ -3180,6 +3337,7 @@ namespace LucDockApp
             _menuRes = FluentFlyoutTheme.BuildContextMenuResources(_prefs.Theme ?? "light");
 
             LoadTodos();
+            TodoStore.Changed += OnTodoStoreChanged;
 
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
@@ -3394,10 +3552,12 @@ namespace LucDockApp
             Closed += (s, e) =>
             {
                 _closing = true;
+                TodoStore.Changed -= OnTodoStoreChanged;
                 if (_tickTimer != null) _tickTimer.Stop();
                 if (_lyricSyncTimer != null) _lyricSyncTimer.Stop();
                 if (_isPrimary)
                 {
+                    GpuUsageMonitor.DisposeAll();
                     var peerCopy = new List<DesktopWidgetsWindow>(_peers.Values);
                     _peers.Clear();
                     foreach (var p in peerCopy)
@@ -4144,32 +4304,19 @@ namespace LucDockApp
 
         private void LoadTodos()
         {
-            try
-            {
-                if (File.Exists(_todosPath))
-                {
-                    var ser = new JavaScriptSerializer();
-                    var list = ser.Deserialize<List<TodoItem>>(File.ReadAllText(_todosPath, Encoding.UTF8));
-                    if (list != null) { _todos = list; return; }
-                }
-            }
-            catch { }
-            _todos = new List<TodoItem>
-            {
-                new TodoItem { Text = L10n.T("w_todo_def1"), Done = false },
-                new TodoItem { Text = L10n.T("w_todo_def2"), Done = false }
-            };
+            _todos = TodoStore.GetSnapshot(_todosPath, true);
         }
 
-        private void SaveTodos()
+        private void OnTodoStoreChanged()
         {
-            try
+            if (_closing) return;
+            Dispatcher.BeginInvoke(new Action(() =>
             {
-                var ser = new JavaScriptSerializer();
-                File.WriteAllText(_todosPath, ser.Serialize(_todos), Encoding.UTF8);
-                DockPrefs.SyncLiveSnapshot();
-            }
-            catch { }
+                if (_closing) return;
+                _todos = TodoStore.GetSnapshot(_todosPath, true);
+                if (_todoItemsHost != null && _todoFont != null && _todoMainBr != null && _todoSubBr != null && _todoSubtleBr != null)
+                    RenderTodoRows(_todoFont, _todoMainBr, _todoSubBr, _todoSubtleBr);
+            }));
         }
 
         private static BitmapSource _genericMediaBmp;
@@ -5370,9 +5517,8 @@ namespace LucDockApp
             {
                 var clearBtn = BuildMiniChip(L10n.T("w_clear_done"), subtleBr, subBr, () =>
                 {
-                    _todos.RemoveAll(t => t.Done);
-                    SaveTodos();
-                    RenderTodoRows(bodyFont, mainBr, subBr, subtleBr);
+                    if (!TodoStore.Mutate(_todosPath, true, list => list.RemoveAll(t => t.Done)))
+                        MessageBox.Show(L10n.T("todo_save_err"), L10n.T("w_todo"), MessageBoxButton.OK, MessageBoxImage.Warning);
                 });
                 DockPanel.SetDock(clearBtn, Dock.Right);
                 hdr.Children.Add(clearBtn);
@@ -5400,6 +5546,10 @@ namespace LucDockApp
                 sp.Children.Add(pWrap);
             }
 
+            _todoFont = bodyFont;
+            _todoMainBr = mainBr;
+            _todoSubBr = subBr;
+            _todoSubtleBr = subtleBr;
             _todoItemsHost = new StackPanel { Margin = new Thickness(0, 0, 0, tier == 0 ? 0 : 8) };
             sp.Children.Add(_todoItemsHost);
             RenderTodoRows(bodyFont, mainBr, subBr, subtleBr);
@@ -5415,10 +5565,11 @@ namespace LucDockApp
                 {
                     if (e.Key == Key.Enter && !string.IsNullOrWhiteSpace(tb.Text))
                     {
-                        _todos.Add(new TodoItem { Text = tb.Text.Trim(), Done = false });
-                        tb.Text = "";
-                        SaveTodos();
-                        RenderTodoRows(bodyFont, mainBr, subBr, subtleBr);
+                        string newText = tb.Text.Trim();
+                        if (TodoStore.Mutate(_todosPath, true, list => list.Add(new TodoItem { Id = Guid.NewGuid().ToString("N"), Text = newText, Done = false })))
+                            tb.Text = "";
+                        else
+                            MessageBox.Show(L10n.T("todo_save_err"), L10n.T("w_todo"), MessageBoxButton.OK, MessageBoxImage.Warning);
                     }
                 };
                 g.Children.Add(ph);
@@ -5491,9 +5642,20 @@ namespace LucDockApp
                 rowWrap.MouseLeftButtonUp += (s, e) =>
                 {
                     e.Handled = true;
-                    captured.Done = !captured.Done;
-                    SaveTodos();
-                    RenderTodoRows(bodyFont, mainBr, subBr, subtleBr);
+                    string targetId = captured.Id;
+                    bool saved = TodoStore.Mutate(_todosPath, true, list =>
+                    {
+                        for (int idx = 0; idx < list.Count; idx++)
+                        {
+                            if (string.Equals(list[idx].Id, targetId, StringComparison.Ordinal))
+                            {
+                                list[idx].Done = !list[idx].Done;
+                                break;
+                            }
+                        }
+                    });
+                    if (!saved)
+                        MessageBox.Show(L10n.T("todo_save_err"), L10n.T("w_todo"), MessageBoxButton.OK, MessageBoxImage.Warning);
                 };
                 _todoItemsHost.Children.Add(rowWrap);
             }
@@ -6404,9 +6566,10 @@ namespace LucDockApp
                         string capLocalPath = snap.LocalFilePath;
                         UpdateLiveLyricFrame();
 
+                        Func<bool> transEnabledNow = () => _prefs != null && _prefs.WidgetLyricsShowTrans;
                         ThreadPool.QueueUserWorkItem(_ =>
                         {
-                            var fetched = LyricsEngine.FetchLyrics(capTitle, capArtist, capAlbum, capDur, capLocalPath);
+                            var fetched = LyricsEngine.FetchLyrics(capTitle, capArtist, capAlbum, capDur, capLocalPath, transEnabledNow);
                             Dispatcher.BeginInvoke(new Action(() =>
                             {
                                 if (_activeLyricsQueryKey == qKey)
@@ -6570,13 +6733,14 @@ namespace LucDockApp
                 if (_prefs.WidgetLyricsShowTrans && _activeLyrics != null && !_activeLyrics.HasTrans && LyricsEngine.NeedsChineseTranslation(_activeLyrics))
                 {
                     var targetLrc = _activeLyrics;
-                    FlashLyricToast("正在翻译...");
+                    Func<bool> transEnabledNow = () => _prefs != null && _prefs.WidgetLyricsShowTrans;
+                    FlashLyricToast(L10n.T("w_lyric_translating"));
                     ThreadPool.QueueUserWorkItem(_ =>
                     {
-                        bool ok = LyricsEngine.EnsureChineseTranslation(targetLrc);
+                        bool ok = LyricsEngine.EnsureChineseTranslation(targetLrc, transEnabledNow);
                         Dispatcher.BeginInvoke(new Action(() =>
                         {
-                            if (ok && _activeLyrics == targetLrc)
+                            if (ok && _activeLyrics == targetLrc && _prefs != null && _prefs.WidgetLyricsShowTrans)
                             {
                                 _lastShownLyricIdx = -2;
                                 UpdateLiveLyricFrame();
@@ -7073,16 +7237,32 @@ namespace LucDockApp
         {
             if (_weatherTempText == null) return;
             _lastWeatherRefreshUtc = DateTime.UtcNow;
+            int reqSeq = ++_weatherReqSeq;
             bool auto = _prefs.WidgetWeatherAutoDetect;
             string city = _prefs.WidgetWeatherCity ?? "";
             WeatherService.FetchAsync(auto, city, forceRefresh, data =>
             {
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    if (_closing || _weatherTempText == null) return;
+                    if (_closing || _weatherTempText == null || reqSeq != _weatherReqSeq) return;
                     if (data == null || !data.Ok)
                     {
-                        if (_weatherCondText != null) _weatherCondText.Text = L10n.T("w_weather_err");
+                        bool unsetCity = !auto && string.IsNullOrWhiteSpace(city);
+                        if (_weatherCondText != null)
+                        {
+                            _weatherCondText.Text = unsetCity
+                                ? L10n.T("w_weather_need_city")
+                                : L10n.T("w_weather_err");
+                        }
+                        if (unsetCity)
+                        {
+                            if (_weatherCityText != null) _weatherCityText.Text = L10n.T("w_weather");
+                            if (_weatherTempText != null) _weatherTempText.Text = "--°";
+                            if (_weatherHlText != null) _weatherHlText.Text = "";
+                            if (_weatherFeelsText != null) _weatherFeelsText.Text = "--°";
+                            if (_weatherHumText != null) _weatherHumText.Text = (_weatherFeelsText != null) ? "--%" : "";
+                            if (_weatherWindText != null) _weatherWindText.Text = "--";
+                        }
                         return;
                     }
                     if (_weatherCityText != null) _weatherCityText.Text = data.City;

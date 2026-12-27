@@ -124,8 +124,6 @@ namespace LucDockApp
         [DllImport("user32.dll")]
         private static extern bool SetCursorPos(int X, int Y);
 
-        [DllImport("user32.dll")]
-        private static extern bool GetCursorPos(out Native.POINT lpPoint);
 
         [DllImport("user32.dll")]
         private static extern bool GetCursorInfo(ref CURSORINFO pci);
@@ -213,8 +211,6 @@ namespace LucDockApp
         [DllImport("user32.dll")]
         private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
 
-        [DllImport("user32.dll")]
-        private static extern short GetAsyncKeyState(int vKey);
 
         [DllImport("shell32.dll")]
         private static extern int SHGetKnownFolderPath(
@@ -367,7 +363,7 @@ namespace LucDockApp
                 if (needWake && fg != IntPtr.Zero && IsWindow(fg))
                 {
                     Native.POINT curPt;
-                    if (GetCursorPos(out curPt))
+                    if (Native.GetCursorPos(out curPt))
                         SetCursorPos(curPt.X, curPt.Y);
                 }
             }
@@ -580,6 +576,33 @@ namespace LucDockApp
             return null;
         }
 
+        private static T PollUntil<T>(Func<T> probe, Func<T, bool> ready, int timeoutMs, int initialDelayMs = 4, int maxDelayMs = 18)
+        {
+            var sw = Stopwatch.StartNew();
+            T val = probe();
+            if (ready(val)) return val;
+            int delay = initialDelayMs;
+            int spinCount = 0;
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                if (spinCount < 2 && delay <= 4)
+                {
+                    Thread.Yield();
+                    spinCount++;
+                }
+                else
+                {
+                    int remain = timeoutMs - (int)sw.ElapsedMilliseconds;
+                    if (remain <= 0) break;
+                    Thread.Sleep(Math.Min(delay, remain));
+                    if (delay < maxDelayMs) delay = Math.Min(maxDelayMs, delay + 4);
+                }
+                val = probe();
+                if (ready(val)) return val;
+            }
+            return val;
+        }
+
         private static bool OpenInvisibleOverflow(out IntPtr trayHwnd, out IntPtr ovHwnd, out InvokePattern chevronInvoke)
         {
             trayHwnd = FindWindow("Shell_TrayWnd", null);
@@ -590,26 +613,16 @@ namespace LucDockApp
             // Clip Shell_TrayWnd to 0x0 pixels BEFORE showing -> 100% invisible & 100% unclickable!
             ApplyZeroRegion(trayHwnd);
             ShowWindow(trayHwnd, 5); // SW_SHOW
-            Thread.Sleep(30);
+            IntPtr capTray = trayHwnd;
 
-            // Try locating chevron directly via UIA first (avoids synthetic Win+B keybd_event & cursor vanish!)
-            AutomationElement chev = FindChevronButton(trayHwnd);
-            if (chev == null)
-            {
-                Thread.Sleep(25);
-                chev = FindChevronButton(trayHwnd);
-            }
+            // Adaptive fast locate for chevron directly via UIA (avoids synthetic Win+B & fixed sleeps)
+            AutomationElement chev = PollUntil(() => FindChevronButton(capTray), el => el != null, 55, 8, 16);
             if (chev == null)
             {
                 SendWinB();
                 EnsureCursorVisible();
-                // Adaptive fast poll for chevron (typically ready in 55-90ms instead of fixed 270ms sleep!)
-                for (int k = 0; k < 14; k++)
-                {
-                    Thread.Sleep(k == 0 ? 45 : 22);
-                    chev = FindChevronButton(trayHwnd);
-                    if (chev != null) break;
-                }
+                // Deadline-capped adaptive poll (strict <=300ms ceiling regardless of 15.6ms OS timer granularity)
+                chev = PollUntil(() => FindChevronButton(capTray), el => el != null, 300, 16, 24);
             }
             if (chev == null) return false;
 
@@ -628,32 +641,20 @@ namespace LucDockApp
             if (ovHwnd == IntPtr.Zero)
             {
                 chevronInvoke.Invoke();
-                for (int k = 0; k < 180; k++)
-                {
-                    Thread.Sleep(1);
-                    ovHwnd = FindVisibleOverflowWindow();
-                    if (ovHwnd != IntPtr.Zero)
-                    {
-                        ApplyZeroRegion(ovHwnd);
-                        break;
-                    }
-                }
+                // Deadline-capped adaptive poll (replaces 180x Thread.Sleep(1) which could stall ~2.8s at 15.6ms clock!)
+                ovHwnd = PollUntil(() => FindVisibleOverflowWindow(), h => h != IntPtr.Zero, 240, 4, 14);
+                if (ovHwnd != IntPtr.Zero) ApplyZeroRegion(ovHwnd);
             }
             if (ovHwnd != IntPtr.Zero)
             {
                 ApplyZeroRegion(ovHwnd);
-                // Adaptive brief wait for XAML overflow buttons to populate (usually ready in ~18-25ms)
+                // Deadline-capped wait for XAML overflow buttons to populate (strict <=100ms ceiling)
                 try
                 {
                     var ovEl = AutomationElement.FromHandle(ovHwnd);
-                    for (int w = 0; w < 8; w++)
-                    {
-                        var test = ovEl.FindFirst(TreeScope.Descendants, _condNotifyIcon);
-                        if (test != null) break;
-                        Thread.Sleep(10);
-                    }
+                    PollUntil(() => ovEl.FindFirst(TreeScope.Descendants, _condNotifyIcon), el => el != null, 100, 6, 14);
                 }
-                catch { Thread.Sleep(35); }
+                catch { Thread.Sleep(25); }
                 return true;
             }
             return false;
@@ -1209,12 +1210,9 @@ namespace LucDockApp
             if (item == null || targetPids == null || targetPids.Count == 0) return;
             try
             {
-                // Give the app up to ~200ms to respond natively to the tray click
-                for (int i = 0; i < 6; i++)
-                {
-                    if (IsForegroundInPids(targetPids) || HasVisiblePopupMenuWindow()) return;
-                    Thread.Sleep(35);
-                }
+                // Deadline-capped adaptive wait (~210ms ceiling) for native tray click response
+                if (PollUntil(() => IsForegroundInPids(targetPids) || HasVisiblePopupMenuWindow(), ok => ok, 210, 12, 24))
+                    return;
 
                 IntPtr fgNow = GetForegroundWindow();
                 if (fgNow != IntPtr.Zero && fgNow != fgBefore)
@@ -1359,7 +1357,7 @@ namespace LucDockApp
                         // Phase 2: If delayed menu hasn't appeared yet, wait for late menu OR user click/foreground change (never premature!)
                         if (!menuSeen)
                         {
-                            bool wasDown = (((ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02)) & 0x8000) != 0;
+                            bool wasDown = (((ushort)Native.GetAsyncKeyState(0x01) | (ushort)Native.GetAsyncKeyState(0x02)) & 0x8000) != 0;
                             IntPtr initialFg = GetForegroundWindow();
                             for (int k = 0; k < 200; k++)
                             {
@@ -1370,7 +1368,7 @@ namespace LucDockApp
                                     menuSeen = true;
                                     break;
                                 }
-                                bool down = (((ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02)) & 0x8000) != 0;
+                                bool down = (((ushort)Native.GetAsyncKeyState(0x01) | (ushort)Native.GetAsyncKeyState(0x02)) & 0x8000) != 0;
                                 if (down && !wasDown) { Thread.Sleep(110); break; }
                                 wasDown = down;
                                 IntPtr fg = GetForegroundWindow();
@@ -1385,8 +1383,8 @@ namespace LucDockApp
 
                         if (menuSeen)
                         {
-                            GetAsyncKeyState(0x01); GetAsyncKeyState(0x0D); GetAsyncKeyState(0x1B);
-                            bool sawLmbDown = (GetAsyncKeyState(0x01) & 0x8000) != 0;
+                            Native.GetAsyncKeyState(0x01); Native.GetAsyncKeyState(0x0D); Native.GetAsyncKeyState(0x1B);
+                            bool sawLmbDown = (Native.GetAsyncKeyState(0x01) & 0x8000) != 0;
                             bool userCommitted = false;
                             int postCommitTicks = 0;
 
@@ -1398,8 +1396,8 @@ namespace LucDockApp
                                 bool stillOpen = HasVisiblePopupMenuWindow() || HasNewVisiblePopupForPid(item.Win10OwnerPid, baselinePopups);
                                 if (!stillOpen) break;
 
-                                bool lmbDown = (GetAsyncKeyState(0x01) & 0x8000) != 0;
-                                bool escOrEnter = ((GetAsyncKeyState(0x1B) & 0x0001) != 0) || ((GetAsyncKeyState(0x0D) & 0x0001) != 0);
+                                bool lmbDown = (Native.GetAsyncKeyState(0x01) & 0x8000) != 0;
+                                bool escOrEnter = ((Native.GetAsyncKeyState(0x1B) & 0x0001) != 0) || ((Native.GetAsyncKeyState(0x0D) & 0x0001) != 0);
                                 if ((sawLmbDown && !lmbDown) || escOrEnter)
                                 {
                                     userCommitted = true;
@@ -1674,8 +1672,8 @@ namespace LucDockApp
                             ThreadPool.QueueUserWorkItem(__ =>
                             {
                                 // Drain stale click/key bits right after the native menu opens
-                                GetAsyncKeyState(0x01); GetAsyncKeyState(0x0D); GetAsyncKeyState(0x1B);
-                                bool sawLmbDown = (GetAsyncKeyState(0x01) & 0x8000) != 0;
+                                Native.GetAsyncKeyState(0x01); Native.GetAsyncKeyState(0x0D); Native.GetAsyncKeyState(0x1B);
+                                bool sawLmbDown = (Native.GetAsyncKeyState(0x01) & 0x8000) != 0;
                                 bool userCommitted = false;
                                 int postCommitTicks = 0;
 
@@ -1689,8 +1687,8 @@ namespace LucDockApp
 
                                     if (watchRightClickMenu && k >= 5)
                                     {
-                                        bool lmbDown = (GetAsyncKeyState(0x01) & 0x8000) != 0;
-                                        bool escOrEnter = ((GetAsyncKeyState(0x1B) & 0x0001) != 0) || ((GetAsyncKeyState(0x0D) & 0x0001) != 0);
+                                        bool lmbDown = (Native.GetAsyncKeyState(0x01) & 0x8000) != 0;
+                                        bool escOrEnter = ((Native.GetAsyncKeyState(0x1B) & 0x0001) != 0) || ((Native.GetAsyncKeyState(0x0D) & 0x0001) != 0);
                                         if ((sawLmbDown && !lmbDown) || escOrEnter)
                                         {
                                             userCommitted = true;
@@ -1817,6 +1815,7 @@ namespace LucDockApp
             public List<string> Aliases = new List<string>();
         }
 
+        private const int MaxKnownFolderCacheEntries = 256;
         private static readonly Dictionary<string, string> _knownFolderCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private static readonly Dictionary<string, Tuple<string, string>> _verInfoCache = new Dictionary<string, Tuple<string, string>>(StringComparer.OrdinalIgnoreCase);
         private static List<Tuple<string, string>> _shortcutCache;
@@ -1850,6 +1849,7 @@ namespace LucDockApp
                                 }
                             }
                             catch { }
+                            if (_knownFolderCache.Count >= MaxKnownFolderCacheEntries) _knownFolderCache.Clear();
                             _knownFolderCache[guidStr] = folderPath;
                         }
                     }

@@ -90,16 +90,20 @@ namespace LucDockApp
                 }
 
                 // Also index Windows shell:AppsFolder so Microsoft Store / MSIX desktop apps (e.g. Muse) are instantly searchable!
+                object sh = null;
+                object ns = null;
+                object itemsObj = null;
                 try
                 {
                     var shType = Type.GetTypeFromProgID("Shell.Application");
                     if (shType != null)
                     {
-                        object sh = Activator.CreateInstance(shType);
-                        object ns = shType.InvokeMember("NameSpace", System.Reflection.BindingFlags.InvokeMethod, null, sh, new object[] { "shell:AppsFolder" });
+                        sh = Activator.CreateInstance(shType);
+                        ns = shType.InvokeMember("NameSpace", System.Reflection.BindingFlags.InvokeMethod, null, sh, new object[] { "shell:AppsFolder" });
                         if (ns != null)
                         {
-                            var items = ns.GetType().InvokeMember("Items", System.Reflection.BindingFlags.InvokeMethod, null, ns, null) as System.Collections.IEnumerable;
+                            itemsObj = ns.GetType().InvokeMember("Items", System.Reflection.BindingFlags.InvokeMethod, null, ns, null);
+                            var items = itemsObj as System.Collections.IEnumerable;
                             if (items != null)
                             {
                                 foreach (var it in items)
@@ -123,12 +127,26 @@ namespace LucDockApp
                                         }
                                     }
                                     catch { }
+                                    finally
+                                    {
+                                        if (it != null && System.Runtime.InteropServices.Marshal.IsComObject(it))
+                                            try { System.Runtime.InteropServices.Marshal.ReleaseComObject(it); } catch { }
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 catch { }
+                finally
+                {
+                    if (itemsObj != null && System.Runtime.InteropServices.Marshal.IsComObject(itemsObj))
+                        try { System.Runtime.InteropServices.Marshal.ReleaseComObject(itemsObj); } catch { }
+                    if (ns != null && System.Runtime.InteropServices.Marshal.IsComObject(ns))
+                        try { System.Runtime.InteropServices.Marshal.ReleaseComObject(ns); } catch { }
+                    if (sh != null && System.Runtime.InteropServices.Marshal.IsComObject(sh))
+                        try { System.Runtime.InteropServices.Marshal.ReleaseComObject(sh); } catch { }
+                }
 
                 lock (_lock)
                 {
@@ -153,6 +171,8 @@ namespace LucDockApp
     public class SpotlightWindow : Window
     {
         private static readonly Regex _mathRx = new Regex(@"^[\d\s\+\-\*/\(\)\.]+$", RegexOptions.Compiled);
+        private static readonly object _calcLock = new object();
+        private static readonly DataTable _calcTable = new DataTable();
 
         private readonly AppsConfig _cfg;
         private readonly DockPrefs _prefs;
@@ -446,8 +466,8 @@ namespace LucDockApp
             {
                 try
                 {
-                    var dt = new DataTable();
-                    object val = dt.Compute(q, "");
+                    object val;
+                    lock (_calcLock) { val = _calcTable.Compute(q, ""); }
                     if (val != null)
                     {
                         string ans = Convert.ToDouble(val).ToString("0.######");

@@ -23,6 +23,180 @@ using Microsoft.Win32;
 namespace LucDockApp
 {
     // =========================================================================
+    // ON-DEMAND LOW-LEVEL MOUSE HOOK FOR OUTSIDE-CLICK DISMISS (0Hz IDLE CPU)
+    // Replaces 8x 20ms (50Hz) polling timers across popup windows.
+    // Hook is installed ONLY while >= 1 popup is open, and unhooked immediately
+    // when the last popup closes. Falls back to a shared 50ms timer if hook fails.
+    // =========================================================================
+    internal sealed class OutsideClickWatcher
+    {
+        private delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MSLLHOOKSTRUCT
+        {
+            public Native.POINT pt;
+            public uint mouseData;
+            public uint flags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        private const int WH_MOUSE_LL = 14;
+        private const int WM_LBUTTONDOWN = 0x0201;
+        private const int WM_RBUTTONDOWN = 0x0204;
+        private const int WM_MBUTTONDOWN = 0x0207;
+
+        private static readonly List<OutsideClickWatcher> _active = new List<OutsideClickWatcher>();
+        private static readonly LowLevelMouseProc _hookProc = HookCallback;
+        private static IntPtr _mouseHook = IntPtr.Zero;
+        private static DispatcherTimer _fallbackTimer;
+        private static bool _fallbackWasDown;
+
+        private readonly Window _owner;
+        private readonly Func<bool> _shouldSuppress;
+        private readonly Func<DateTime> _getOpenedAtUtc;
+        private readonly Func<double, double, bool> _isInsideCustom;
+        private readonly Action _onOutsideClick;
+        private readonly double _graceMs;
+        private readonly double _insetPx;
+        private bool _started;
+
+        public OutsideClickWatcher(
+            Window owner,
+            Func<bool> shouldSuppress,
+            Func<DateTime> getOpenedAtUtc,
+            Action onOutsideClick,
+            double graceMs = 140.0,
+            double insetPx = 6.0,
+            Func<double, double, bool> isInsideCustom = null)
+        {
+            _owner = owner;
+            _shouldSuppress = shouldSuppress;
+            _getOpenedAtUtc = getOpenedAtUtc;
+            _onOutsideClick = onOutsideClick;
+            _graceMs = graceMs;
+            _insetPx = insetPx;
+            _isInsideCustom = isInsideCustom;
+        }
+
+        public void Start()
+        {
+            if (_started) return;
+            _started = true;
+            if (!_active.Contains(this)) _active.Add(this);
+            EnsureHookInstalled();
+        }
+
+        public void Stop()
+        {
+            if (!_started) return;
+            _started = false;
+            _active.Remove(this);
+            if (_active.Count == 0) TeardownHook();
+        }
+
+        private static void EnsureHookInstalled()
+        {
+            if (_mouseHook != IntPtr.Zero || (_fallbackTimer != null && _fallbackTimer.IsEnabled)) return;
+            try
+            {
+                using (var curProc = Process.GetCurrentProcess())
+                using (var curMod = curProc.MainModule)
+                {
+                    IntPtr hMod = Native.GetModuleHandle(curMod != null ? curMod.ModuleName : null);
+                    _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _hookProc, hMod, 0);
+                }
+            }
+            catch (Exception ex) { DiagLog.Error("OutsideClickHook", ex); }
+
+            if (_mouseHook == IntPtr.Zero)
+            {
+                if (_fallbackTimer == null)
+                {
+                    _fallbackTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+                    _fallbackTimer.Tick += OnFallbackTick;
+                }
+                int initMask = (ushort)Native.GetAsyncKeyState(0x01) | (ushort)Native.GetAsyncKeyState(0x02) | (ushort)Native.GetAsyncKeyState(0x04);
+                _fallbackWasDown = (initMask & 0x8000) != 0;
+                _fallbackTimer.Start();
+            }
+        }
+
+        private static void TeardownHook()
+        {
+            if (_mouseHook != IntPtr.Zero)
+            {
+                try { Native.UnhookWindowsHookEx(_mouseHook); } catch { }
+                _mouseHook = IntPtr.Zero;
+            }
+            if (_fallbackTimer != null) _fallbackTimer.Stop();
+        }
+
+        private static void OnFallbackTick(object sender, EventArgs e)
+        {
+            int mask = (ushort)Native.GetAsyncKeyState(0x01) | (ushort)Native.GetAsyncKeyState(0x02) | (ushort)Native.GetAsyncKeyState(0x04);
+            bool anyDown = (mask & 0x8000) != 0;
+            bool anyClicked = (mask & 0x0001) != 0;
+            if ((anyDown && !_fallbackWasDown) || anyClicked)
+            {
+                Native.POINT pt;
+                if (Native.GetCursorPos(out pt)) DispatchClick(pt.X, pt.Y);
+            }
+            _fallbackWasDown = anyDown;
+        }
+
+        private static IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0)
+            {
+                int msg = wParam.ToInt32();
+                if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN)
+                {
+                    var hs = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
+                    int px = hs.pt.X;
+                    int py = hs.pt.Y;
+                    var app = Application.Current;
+                    if (app != null && app.Dispatcher != null)
+                        app.Dispatcher.BeginInvoke(new Action(() => DispatchClick(px, py)));
+                }
+            }
+            return Native.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+        }
+
+        private static void DispatchClick(int devX, int devY)
+        {
+            if (_active.Count == 0) return;
+            var snapshot = _active.ToArray();
+            for (int i = 0; i < snapshot.Length; i++)
+            {
+                snapshot[i].HandleClick(devX, devY);
+            }
+        }
+
+        private void HandleClick(int devX, int devY)
+        {
+            if (!_started || _owner == null) return;
+            if (_shouldSuppress != null && _shouldSuppress()) return;
+            if (_getOpenedAtUtc != null && (DateTime.UtcNow - _getOpenedAtUtc()).TotalMilliseconds <= _graceMs) return;
+
+            var src = PresentationSource.FromVisual(_owner);
+            double sx = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M11 : 1.0;
+            double sy = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M22 : 1.0;
+            double x = devX * sx;
+            double y = devY * sy;
+
+            bool inside = (x >= _owner.Left + _insetPx && x <= _owner.Left + _owner.ActualWidth - _insetPx &&
+                           y >= _owner.Top + _insetPx && y <= _owner.Top + _owner.ActualHeight - _insetPx);
+            if (!inside && _isInsideCustom != null) inside = _isInsideCustom(x, y);
+            if (!inside && _onOutsideClick != null) _onOutsideClick();
+        }
+    }
+
+    // =========================================================================
     // NATIVE WINDOWS 11 NIGHT LIGHT & DDC/CI HARDWARE MONITOR BRIGHTNESS
     // =========================================================================
     internal static class DisplayControlHelper
@@ -68,7 +242,12 @@ namespace LucDockApp
                 {
                     if (key == null) return false;
                     var data = key.GetValue("Data") as byte[];
-                    if (data == null || data.Length < 25) return false;
+                    // Guard against undocumented CloudStore format changes or length overflow
+                    if (data == null || data.Length < 25 || data[0] != 0x43 || data[1] != 0x42 || data[2] != 0x01)
+                    {
+                        DiagLog.Warn("NightLight", "Unexpected CloudStore NightLight binary header or length.");
+                        return false;
+                    }
 
                     supported = true;
                     bool currentlyOn = (data[23] == 0x10 && data[24] == 0x00);
@@ -82,6 +261,11 @@ namespace LucDockApp
                     }
                     else
                     {
+                        if (data[18] > 253)
+                        {
+                            DiagLog.Warn("NightLight", "NightLight CloudStore length byte near overflow; skipping write.");
+                            return false;
+                        }
                         next = new byte[data.Length + 2];
                         Array.Copy(data, 0, next, 0, 23);
                         next[23] = 0x10;
@@ -107,8 +291,9 @@ namespace LucDockApp
                     return true;
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                DiagLog.Error("NightLight", ex);
                 newState = IsNightLightEnabled();
                 return false;
             }
@@ -226,6 +411,7 @@ namespace LucDockApp
         public string ProfileName = "";
         public uint AuthAlgo;
         public uint CipherAlgo;
+        public Guid InterfaceGuid = Guid.Empty;
     }
 
     internal static class NetworkWifiHelper
@@ -503,7 +689,8 @@ namespace LucDockApp
                                     HasProfile = hasProf,
                                     ProfileName = hasProf ? wn.strProfileName : "",
                                     AuthAlgo = wn.dot11DefaultAuthAlgorithm,
-                                    CipherAlgo = wn.dot11DefaultCipherAlgorithm
+                                    CipherAlgo = wn.dot11DefaultCipherAlgorithm,
+                                    InterfaceGuid = primaryGuid
                                 };
                             }
                         }
@@ -537,8 +724,64 @@ namespace LucDockApp
             return sb.ToString();
         }
 
-        private static string BuildProfileXml(WifiNetworkEntry net, string password)
+        private static string RedactSsidForLog(string ssid)
         {
+            if (string.IsNullOrEmpty(ssid)) return "<empty>";
+            return "<ssid len=" + ssid.Length + ">";
+        }
+
+        public static bool IsConnectedToSsid(Guid preferredGuid, string targetSsid)
+        {
+            if (string.IsNullOrWhiteSpace(targetSsid)) return false;
+            IntPtr hClient = IntPtr.Zero;
+            IntPtr pIfaces = IntPtr.Zero;
+            try
+            {
+                uint negVer;
+                if (WlanOpenHandle(2, IntPtr.Zero, out negVer, out hClient) != 0 || hClient == IntPtr.Zero) return false;
+                if (WlanEnumInterfaces(hClient, IntPtr.Zero, out pIfaces) != 0 || pIfaces == IntPtr.Zero) return false;
+                Guid guid = ResolveTargetInterface(pIfaces, preferredGuid);
+                if (guid == Guid.Empty) return false;
+                int sig;
+                string active = ReadCurrentConnectionSsid(hClient, guid, out sig);
+                return string.Equals(active, targetSsid, StringComparison.Ordinal);
+            }
+            catch { return false; }
+            finally
+            {
+                if (pIfaces != IntPtr.Zero) WlanFreeMemory(pIfaces);
+                if (hClient != IntPtr.Zero) WlanCloseHandle(hClient, IntPtr.Zero);
+            }
+        }
+
+        private static Guid ResolveTargetInterface(IntPtr pIfaces, Guid preferredGuid)
+        {
+            int count = Marshal.ReadInt32(pIfaces, 0);
+            if (count <= 0) return Guid.Empty;
+            int ifaceSize = Marshal.SizeOf(typeof(WLAN_INTERFACE_INFO));
+            Guid fallback = Guid.Empty;
+            for (int i = 0; i < count; i++)
+            {
+                IntPtr ip = new IntPtr(pIfaces.ToInt64() + 8 + (long)i * ifaceSize);
+                var iface = (WLAN_INTERFACE_INFO)Marshal.PtrToStructure(ip, typeof(WLAN_INTERFACE_INFO));
+                if (preferredGuid != Guid.Empty)
+                {
+                    if (iface.InterfaceGuid == preferredGuid)
+                        return iface.InterfaceGuid;
+                }
+                else
+                {
+                    if (fallback == Guid.Empty || iface.isState == WlanIntfStateConnected)
+                        fallback = iface.InterfaceGuid;
+                }
+            }
+            // When caller explicitly bound an adapter GUID, NEVER fall back to another adapter
+            return preferredGuid != Guid.Empty ? Guid.Empty : fallback;
+        }
+
+        private static string BuildProfileXml(WifiNetworkEntry net, string password, out string errorMsg)
+        {
+            errorMsg = null;
             string safeName = SecurityElement.Escape(net.Ssid);
             string hexSsid = ToHexUtf8(net.Ssid);
             if (!net.IsSecured)
@@ -551,10 +794,35 @@ namespace LucDockApp
                     "<MSM><security><authEncryption><authentication>open</authentication><encryption>none</encryption><useOneX>false</useOneX></authEncryption></security></MSM>" +
                     "</WLANProfile>";
             }
+
+            // DOT11_AUTH_ALGORITHM: 4=WPA_PSK, 5=WPA_NONE, 7=RSNA_PSK(WPA2), 8=WPA3_ENT_192, 9=WPA3_SAE, 10=OWE, 11=WPA3_ENT
+            if (net.AuthAlgo == 10)
+            {
+                return "<?xml version=\"1.0\"?>" +
+                    "<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">" +
+                    "<name>" + safeName + "</name>" +
+                    "<SSIDConfig><SSID><hex>" + hexSsid + "</hex><name>" + safeName + "</name></SSID></SSIDConfig>" +
+                    "<connectionType>ESS</connectionType><connectionMode>auto</connectionMode>" +
+                    "<MSM><security><authEncryption><authentication>OWE</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption></security></MSM>" +
+                    "</WLANProfile>";
+            }
+            if (net.AuthAlgo == 3 || net.AuthAlgo == 6 || net.AuthAlgo == 8 || net.AuthAlgo == 11)
+            {
+                errorMsg = L10n.T("wifi_err_enterprise");
+                return null;
+            }
+            if (net.AuthAlgo == 5)
+            {
+                errorMsg = L10n.T("wifi_err_wpanone");
+                return null;
+            }
+
             string safePwd = SecurityElement.Escape(password ?? "");
-            // AuthAlgo 9 = RSNA_PSK (WPA3-SAE/WPA2); default WPA2PSK + AES works across Win10 & Win11 routers
-            string auth = (net.AuthAlgo == 4 || net.AuthAlgo == 5) ? "WPAPSK" : "WPA2PSK";
-            string enc = (net.CipherAlgo == 2) ? "TKIP" : "AES";
+            string auth;
+            if (net.AuthAlgo == 9) auth = "WPA3SAE";
+            else if (net.AuthAlgo == 4) auth = "WPAPSK";
+            else auth = "WPA2PSK";
+            string enc = (net.CipherAlgo == 2 && auth != "WPA3SAE") ? "TKIP" : "AES";
             return "<?xml version=\"1.0\"?>" +
                 "<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">" +
                 "<name>" + safeName + "</name>" +
@@ -567,27 +835,54 @@ namespace LucDockApp
 
         public static bool Connect(WifiNetworkEntry net, string password)
         {
-            if (net == null || string.IsNullOrWhiteSpace(net.Ssid)) return false;
+            string ignored;
+            return Connect(net, password, out ignored);
+        }
+
+        public static bool Connect(WifiNetworkEntry net, string password, out string errorMsg)
+        {
+            errorMsg = null;
+            if (net == null || string.IsNullOrWhiteSpace(net.Ssid))
+            {
+                errorMsg = L10n.T("wifi_err_invalid_ssid");
+                return false;
+            }
             IntPtr hClient = IntPtr.Zero;
             IntPtr pIfaces = IntPtr.Zero;
             try
             {
                 uint negVer;
-                if (WlanOpenHandle(2, IntPtr.Zero, out negVer, out hClient) != 0 || hClient == IntPtr.Zero) return false;
-                if (WlanEnumInterfaces(hClient, IntPtr.Zero, out pIfaces) != 0 || pIfaces == IntPtr.Zero) return false;
+                if (WlanOpenHandle(2, IntPtr.Zero, out negVer, out hClient) != 0 || hClient == IntPtr.Zero)
+                {
+                    errorMsg = L10n.T("wifi_err_wlan_service");
+                    return false;
+                }
+                if (WlanEnumInterfaces(hClient, IntPtr.Zero, out pIfaces) != 0 || pIfaces == IntPtr.Zero)
+                {
+                    errorMsg = L10n.T("wifi_err_no_adapter");
+                    return false;
+                }
 
-                int count = Marshal.ReadInt32(pIfaces, 0);
-                if (count <= 0) return false;
-                var iface = (WLAN_INTERFACE_INFO)Marshal.PtrToStructure(new IntPtr(pIfaces.ToInt64() + 8), typeof(WLAN_INTERFACE_INFO));
-                Guid guid = iface.InterfaceGuid;
+                Guid guid = ResolveTargetInterface(pIfaces, net.InterfaceGuid);
+                if (guid == Guid.Empty)
+                {
+                    errorMsg = L10n.T("wifi_err_adapter_missing");
+                    return false;
+                }
 
                 string profName = net.ProfileName;
                 if (!net.HasProfile || !string.IsNullOrEmpty(password))
                 {
-                    string xml = BuildProfileXml(net, password);
+                    string xml = BuildProfileXml(net, password, out errorMsg);
+                    if (string.IsNullOrEmpty(xml)) return false;
                     uint reason;
                     uint rSet = WlanSetProfile(hClient, ref guid, 0, xml, null, true, IntPtr.Zero, out reason);
-                    if (rSet != 0) return false;
+                    if (rSet != 0)
+                    {
+                        errorMsg = L10n.T("wifi_err_generic") + " (" + rSet + "/" + reason + ")";
+                        DiagLog.Error("Wifi.SetProfile", RedactSsidForLog(net.Ssid) + " code=" + rSet + " reason=" + reason);
+                        return false;
+                    }
                     profName = net.Ssid;
                 }
 
@@ -600,9 +895,21 @@ namespace LucDockApp
                     dot11BssType = 1, // infrastructure
                     dwFlags = 0
                 };
-                return WlanConnect(hClient, ref guid, ref cp, IntPtr.Zero) == 0;
+                uint rConn = WlanConnect(hClient, ref guid, ref cp, IntPtr.Zero);
+                if (rConn != 0)
+                {
+                    errorMsg = L10n.T("wifi_err_generic") + " (" + rConn + ")";
+                    DiagLog.Error("Wifi.Connect", RedactSsidForLog(net.Ssid) + " code=" + rConn);
+                    return false;
+                }
+                return true;
             }
-            catch { return false; }
+            catch (Exception ex)
+            {
+                errorMsg = L10n.T("wifi_err_generic");
+                DiagLog.Error("Wifi.Connect", RedactSsidForLog(net.Ssid), ex);
+                return false;
+            }
             finally
             {
                 if (pIfaces != IntPtr.Zero) WlanFreeMemory(pIfaces);
@@ -612,6 +919,11 @@ namespace LucDockApp
 
         public static bool Disconnect()
         {
+            return Disconnect(Guid.Empty);
+        }
+
+        public static bool Disconnect(Guid preferredGuid)
+        {
             IntPtr hClient = IntPtr.Zero;
             IntPtr pIfaces = IntPtr.Zero;
             try
@@ -620,25 +932,16 @@ namespace LucDockApp
                 if (WlanOpenHandle(2, IntPtr.Zero, out negVer, out hClient) != 0 || hClient == IntPtr.Zero) return false;
                 if (WlanEnumInterfaces(hClient, IntPtr.Zero, out pIfaces) != 0 || pIfaces == IntPtr.Zero) return false;
 
-                int count = Marshal.ReadInt32(pIfaces, 0);
-                int ifaceSize = Marshal.SizeOf(typeof(WLAN_INTERFACE_INFO));
-                for (int i = 0; i < count; i++)
-                {
-                    var iface = (WLAN_INTERFACE_INFO)Marshal.PtrToStructure(new IntPtr(pIfaces.ToInt64() + 8 + (long)i * ifaceSize), typeof(WLAN_INTERFACE_INFO));
-                    if (iface.isState == WlanIntfStateConnected)
-                    {
-                        Guid g = iface.InterfaceGuid;
-                        return WlanDisconnect(hClient, ref g, IntPtr.Zero) == 0;
-                    }
-                }
+                Guid guid = ResolveTargetInterface(pIfaces, preferredGuid);
+                if (guid == Guid.Empty) return false;
+                return WlanDisconnect(hClient, ref guid, IntPtr.Zero) == 0;
             }
-            catch { }
+            catch { return false; }
             finally
             {
                 if (pIfaces != IntPtr.Zero) WlanFreeMemory(pIfaces);
                 if (hClient != IntPtr.Zero) WlanCloseHandle(hClient, IntPtr.Zero);
             }
-            return false;
         }
 
         public static string SignalGlyph(int quality)
@@ -950,11 +1253,7 @@ namespace LucDockApp
     // =========================================================================
     public class ControlCenterWindow : Window
     {
-        [DllImport("user32.dll")]
-        private static extern short GetAsyncKeyState(int vKey);
 
-        [DllImport("user32.dll")]
-        private static extern bool GetCursorPos(out Native.POINT lpPoint);
 
         private readonly TranslateTransform _slideTf;
         private readonly ScaleTransform _scaleTf;
@@ -1028,8 +1327,7 @@ namespace LucDockApp
         private bool _mediaMenuOpen;
         private TextBlock _mediaPlayGlyph;
         private readonly DispatcherTimer _timer;
-        private readonly DispatcherTimer _outsideClickTimer;
-        private bool _wasBtnDown;
+        private readonly OutsideClickWatcher _outsideClickTimer;
         private DateTime _openedAtUtc = DateTime.UtcNow;
         private bool _volDragging;
         private double _volLevel = 0.5;
@@ -1754,35 +2052,17 @@ namespace LucDockApp
             PreviewKeyDown += (s, e) => { if (e.Key == Key.Escape) { e.Handled = true; CloseSmooth(); } };
             Deactivated += (s, e) => { if (!_mediaMenuOpen && (DateTime.UtcNow - _openedAtUtc).TotalMilliseconds > 180) CloseSmooth(); };
 
-            _outsideClickTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(20) };
-            _outsideClickTimer.Tick += (s, e) =>
-            {
-                if (_closing || _mediaMenuOpen || _volDragging || _briDragging || _ccSeekDragging || _ccMedVolDragging) return;
-                int mask = (ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02) | (ushort)GetAsyncKeyState(0x04);
-                bool anyDown = (mask & 0x8000) != 0;
-                bool anyClicked = (mask & 0x0001) != 0;
-                if (((anyDown && !_wasBtnDown) || anyClicked) && (DateTime.UtcNow - _openedAtUtc).TotalMilliseconds > 140)
-                {
-                    Native.POINT pt;
-                    if (GetCursorPos(out pt))
-                    {
-                        var src = PresentationSource.FromVisual(this);
-                        double sx = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M11 : 1.0;
-                        double sy = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M22 : 1.0;
-                        double x = pt.X * sx;
-                        double y = pt.Y * sy;
-                        if (!(x >= Left + 6 && x <= Left + ActualWidth - 6 && y >= Top + 6 && y <= Top + ActualHeight - 6))
-                            CloseSmooth();
-                    }
-                }
-                _wasBtnDown = anyDown;
-            };
+            _outsideClickTimer = new OutsideClickWatcher(
+                this,
+                () => _closing || _mediaMenuOpen || _volDragging || _briDragging || _ccSeekDragging || _ccMedVolDragging,
+                () => _openedAtUtc,
+                CloseSmooth,
+                140.0,
+                6.0);
 
             Loaded += (s, e) =>
             {
                 _openedAtUtc = DateTime.UtcNow;
-                int initMask = (ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02) | (ushort)GetAsyncKeyState(0x04);
-                _wasBtnDown = (initMask & 0x8000) != 0;
 
                 double sw = SystemParameters.PrimaryScreenWidth;
                 double sh = SystemParameters.PrimaryScreenHeight;
@@ -2246,17 +2526,65 @@ namespace LucDockApp
                 pwdDrawer.Children.Add(pwdBox);
                 container.Children.Add(pwdDrawer);
 
+                var statusHint = new TextBlock
+                {
+                    FontSize = 10.5,
+                    Foreground = FrozenBrushCache.Get(Color.FromRgb(220, 38, 38)),
+                    Margin = new Thickness(2, 4, 2, 0),
+                    TextWrapping = TextWrapping.Wrap,
+                    Visibility = Visibility.Collapsed
+                };
+                container.Children.Add(statusHint);
+
                 Action<string> doConnect = pwd =>
                 {
+                    statusHint.Text = L10n.T("wifi_connecting");
+                    statusHint.Foreground = _ccSubBr;
+                    statusHint.Visibility = Visibility.Visible;
                     ThreadPool.QueueUserWorkItem(_ =>
                     {
-                        NetworkWifiHelper.Connect(cap, pwd);
-                        Thread.Sleep(1100);
+                        string connErr;
+                        bool initiated = NetworkWifiHelper.Connect(cap, pwd, out connErr);
+                        bool connectedNow = false;
+                        if (initiated)
+                        {
+                            for (int attempt = 0; attempt < 16; attempt++)
+                            {
+                                Thread.Sleep(500);
+                                if (NetworkWifiHelper.IsConnectedToSsid(cap.InterfaceGuid, cap.Ssid))
+                                {
+                                    connectedNow = true;
+                                    break;
+                                }
+                            }
+                            if (!connectedNow) connErr = L10n.T("wifi_err_timeout");
+                        }
                         Dispatcher.BeginInvoke(new Action(() =>
                         {
                             if (_closing) return;
-                            LoadWifiListAsync(false);
-                            RefreshNetworkTileAsync();
+                            if (!initiated || !connectedNow)
+                            {
+                                statusHint.Text = connErr ?? L10n.T("wifi_err_generic");
+                                statusHint.Foreground = FrozenBrushCache.Get(Color.FromRgb(220, 38, 38));
+                                statusHint.Visibility = Visibility.Visible;
+                                RefreshNetworkTileAsync();
+                                if (!initiated && string.Equals(connErr, L10n.T("wifi_err_adapter_missing"), StringComparison.Ordinal))
+                                {
+                                    var refreshTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
+                                    refreshTimer.Tick += (ts, te) =>
+                                    {
+                                        refreshTimer.Stop();
+                                        if (!_closing) LoadWifiListAsync(false);
+                                    };
+                                    refreshTimer.Start();
+                                }
+                            }
+                            else
+                            {
+                                statusHint.Visibility = Visibility.Collapsed;
+                                LoadWifiListAsync(false);
+                                RefreshNetworkTileAsync();
+                            }
                         }));
                     });
                 };
@@ -2281,7 +2609,7 @@ namespace LucDockApp
                     {
                         ThreadPool.QueueUserWorkItem(_ =>
                         {
-                            NetworkWifiHelper.Disconnect();
+                            NetworkWifiHelper.Disconnect(cap.InterfaceGuid);
                             Thread.Sleep(550);
                             Dispatcher.BeginInvoke(new Action(() =>
                             {
@@ -2291,8 +2619,14 @@ namespace LucDockApp
                             }));
                         });
                     }
-                    else if (cap.HasProfile || !cap.IsSecured)
+                    else if (cap.HasProfile || !cap.IsSecured || cap.AuthAlgo == 10)
                     {
+                        // Open, saved profile, or OWE (Enhanced Open) connect directly without prompting for a passphrase
+                        doConnect("");
+                    }
+                    else if (cap.AuthAlgo == 3 || cap.AuthAlgo == 6 || cap.AuthAlgo == 8 || cap.AuthAlgo == 11 || cap.AuthAlgo == 5)
+                    {
+                        // Enterprise 802.1X or legacy WPA-NONE: show immediate unsupported guidance without password box
                         doConnect("");
                     }
                     else
@@ -2654,8 +2988,6 @@ namespace LucDockApp
             {
                 _ccMediaPicker = null;
                 _openedAtUtc = DateTime.UtcNow;
-                int m = (ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02) | (ushort)GetAsyncKeyState(0x04);
-                _wasBtnDown = (m & 0x8000) != 0;
                 _mediaMenuOpen = false;
             };
             _ccMediaPicker.Show();
@@ -2735,11 +3067,7 @@ namespace LucDockApp
     // =========================================================================
     public class CalendarPanelWindow : Window
     {
-        [DllImport("user32.dll")]
-        private static extern short GetAsyncKeyState(int vKey);
 
-        [DllImport("user32.dll")]
-        private static extern bool GetCursorPos(out Native.POINT lpPoint);
 
         private readonly TranslateTransform _slideTf;
         private readonly ScaleTransform _scaleTf;
@@ -2763,8 +3091,7 @@ namespace LucDockApp
         private readonly TextBlock _selDetailRel;
         private readonly StackPanel _todoHost;
         private readonly DispatcherTimer _timer;
-        private readonly DispatcherTimer _outsideClickTimer;
-        private bool _wasBtnDown;
+        private readonly OutsideClickWatcher _outsideClickTimer;
         private DateTime _openedAtUtc = DateTime.UtcNow;
         private DateTime _lastWheelMonthUtc = DateTime.MinValue;
         private readonly Brush _mainBr;
@@ -2785,6 +3112,7 @@ namespace LucDockApp
             _viewMonth = new DateTime(DateTime.Today.Year, DateTime.Today.Month, 1);
             _todosPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "todos.json");
             LoadTodos();
+            TodoStore.Changed += OnTodoStoreChanged;
 
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
@@ -3023,35 +3351,17 @@ namespace LucDockApp
             PreviewKeyDown += (s, e) => { if (e.Key == Key.Escape) { e.Handled = true; CloseSmooth(); } };
             Deactivated += (s, e) => { if ((DateTime.UtcNow - _openedAtUtc).TotalMilliseconds > 180) CloseSmooth(); };
 
-            _outsideClickTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(20) };
-            _outsideClickTimer.Tick += (s, e) =>
-            {
-                if (_closing) return;
-                int mask = (ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02) | (ushort)GetAsyncKeyState(0x04);
-                bool anyDown = (mask & 0x8000) != 0;
-                bool anyClicked = (mask & 0x0001) != 0;
-                if (((anyDown && !_wasBtnDown) || anyClicked) && (DateTime.UtcNow - _openedAtUtc).TotalMilliseconds > 140)
-                {
-                    Native.POINT pt;
-                    if (GetCursorPos(out pt))
-                    {
-                        var src = PresentationSource.FromVisual(this);
-                        double sx = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M11 : 1.0;
-                        double sy = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M22 : 1.0;
-                        double x = pt.X * sx;
-                        double y = pt.Y * sy;
-                        if (!(x >= Left + 6 && x <= Left + ActualWidth - 6 && y >= Top + 6 && y <= Top + ActualHeight - 6))
-                            CloseSmooth();
-                    }
-                }
-                _wasBtnDown = anyDown;
-            };
+            _outsideClickTimer = new OutsideClickWatcher(
+                this,
+                () => _closing,
+                () => _openedAtUtc,
+                CloseSmooth,
+                140.0,
+                6.0);
 
             Loaded += (s, e) =>
             {
                 _openedAtUtc = DateTime.UtcNow;
-                int initMask = (ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02) | (ushort)GetAsyncKeyState(0x04);
-                _wasBtnDown = (initMask & 0x8000) != 0;
 
                 double sw = SystemParameters.PrimaryScreenWidth;
                 double sh = SystemParameters.PrimaryScreenHeight;
@@ -3072,7 +3382,7 @@ namespace LucDockApp
             _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
             _timer.Tick += (s, e) => UpdateClock(true);
             _timer.Start();
-            Closed += (s, e) => { _timer.Stop(); _outsideClickTimer.Stop(); };
+            Closed += (s, e) => { _timer.Stop(); _outsideClickTimer.Stop(); TodoStore.Changed -= OnTodoStoreChanged; };
         }
 
         private Border BuildSmallFluentPill(string glyph, string text, Brush bg, Brush hoverBg, Brush borderBr, Action onClick)
@@ -3304,26 +3614,18 @@ namespace LucDockApp
 
         private void LoadTodos()
         {
-            try
-            {
-                if (File.Exists(_todosPath))
-                {
-                    var ser = new JavaScriptSerializer();
-                    var list = ser.Deserialize<List<TodoItem>>(File.ReadAllText(_todosPath, Encoding.UTF8));
-                    if (list != null) _todos = list;
-                }
-            }
-            catch { }
+            _todos = TodoStore.GetSnapshot(_todosPath, false);
         }
 
-        private void SaveTodos()
+        private void OnTodoStoreChanged()
         {
-            try
+            if (_closing) return;
+            Dispatcher.BeginInvoke(new Action(() =>
             {
-                var ser = new JavaScriptSerializer();
-                File.WriteAllText(_todosPath, ser.Serialize(_todos), Encoding.UTF8);
-            }
-            catch { }
+                if (_closing) return;
+                _todos = TodoStore.GetSnapshot(_todosPath, false);
+                RenderTodoGlance();
+            }));
         }
 
         private void RenderTodoGlance()
@@ -3373,7 +3675,26 @@ namespace LucDockApp
                     var ease = new CubicEase { EasingMode = EasingMode.EaseIn };
                     rowSlide.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(0, 18, TimeSpan.FromMilliseconds(185)) { EasingFunction = ease });
                     var fade = new DoubleAnimation(1.0, 0.0, TimeSpan.FromMilliseconds(185)) { EasingFunction = ease };
-                    fade.Completed += (fs, fe) => { cap.Done = true; SaveTodos(); if (!_closing) RenderTodoGlance(); };
+                    fade.Completed += (fs, fe) =>
+                    {
+                        string targetId = cap.Id;
+                        bool saved = TodoStore.Mutate(_todosPath, false, list =>
+                        {
+                            for (int idx = 0; idx < list.Count; idx++)
+                            {
+                                if (string.Equals(list[idx].Id, targetId, StringComparison.Ordinal))
+                                {
+                                    list[idx].Done = true;
+                                    break;
+                                }
+                            }
+                        });
+                        if (!saved && !_closing)
+                        {
+                            RenderTodoGlance();
+                            MessageBox.Show(L10n.T("todo_save_err"), L10n.T("w_todo"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                        }
+                    };
                     row.BeginAnimation(OpacityProperty, fade);
                 };
                 _todoHost.Children.Add(row);
@@ -3433,11 +3754,7 @@ namespace LucDockApp
     // =========================================================================
     public class TrayPanelWindow : Window
     {
-        [DllImport("user32.dll")]
-        private static extern short GetAsyncKeyState(int vKey);
 
-        [DllImport("user32.dll")]
-        private static extern bool GetCursorPos(out Native.POINT lpPoint);
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
@@ -3480,9 +3797,8 @@ namespace LucDockApp
         private readonly Brush _tileBorder;
         private readonly Brush _subtleBg;
         private readonly bool _isDark;
-        private readonly DispatcherTimer _outsideClickTimer;
+        private readonly OutsideClickWatcher _outsideClickTimer;
         private readonly DispatcherTimer _liveSyncTimer;
-        private bool _wasBtnDown;
         private DateTime _openedAtUtc = DateTime.UtcNow;
         private bool _closing;
         private bool _refreshing;
@@ -3640,30 +3956,13 @@ namespace LucDockApp
                     CloseSmooth();
             };
 
-            // Bulletproof global outside-click watcher: 20ms poll + 0x8001 (down OR clicked since last tick) catches EVEN 1ms clicks!
-            _outsideClickTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(20) };
-            _outsideClickTimer.Tick += (s, e) =>
-            {
-                if (_closing || _nativeMenuOpen || NativeTrayBridge.IsBusy) return;
-                int mask = (ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02) | (ushort)GetAsyncKeyState(0x04);
-                bool anyDown = (mask & 0x8000) != 0;
-                bool anyClicked = (mask & 0x0001) != 0;
-                if (((anyDown && !_wasBtnDown) || anyClicked) && (DateTime.UtcNow - _openedAtUtc).TotalMilliseconds > 140)
-                {
-                    Native.POINT pt;
-                    if (GetCursorPos(out pt))
-                    {
-                        var src = PresentationSource.FromVisual(this);
-                        double sx = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M11 : 1.0;
-                        double sy = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M22 : 1.0;
-                        double x = pt.X * sx;
-                        double y = pt.Y * sy;
-                        bool inside = (x >= Left + 6 && x <= Left + ActualWidth - 6 && y >= Top + 6 && y <= Top + ActualHeight - 6);
-                        if (!inside) CloseSmooth();
-                    }
-                }
-                _wasBtnDown = anyDown;
-            };
+            _outsideClickTimer = new OutsideClickWatcher(
+                this,
+                () => _closing || _nativeMenuOpen || NativeTrayBridge.IsBusy,
+                () => _openedAtUtc,
+                CloseSmooth,
+                140.0,
+                6.0);
             // Quiet periodic tray sync while panel stays open so icons closed externally also animate away cleanly!
             _liveSyncTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1600) };
             _liveSyncTimer.Tick += (s, e) =>
@@ -3676,9 +3975,6 @@ namespace LucDockApp
             Loaded += (s, e) =>
             {
                 _openedAtUtc = DateTime.UtcNow;
-                // Drain stale 0x0001 pressed bits before arming outside-click monitor
-                int initMask = (ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02) | (ushort)GetAsyncKeyState(0x04);
-                _wasBtnDown = (initMask & 0x8000) != 0;
                 double sw = SystemParameters.PrimaryScreenWidth;
                 double sh = SystemParameters.PrimaryScreenHeight;
                 double w = ActualWidth > 10 ? ActualWidth : Width;
@@ -4239,7 +4535,7 @@ namespace LucDockApp
                 if (ent != null && ent.IsExiting) return;
                 var curItem = ent != null ? ent.Item : item;
                 Native.POINT pt;
-                GetCursorPos(out pt);
+                Native.GetCursorPos(out pt);
                 CloseImmediately();
 
                 bool isBrightnessApp =
@@ -4299,7 +4595,7 @@ namespace LucDockApp
                 if (ent != null && ent.IsExiting) return;
                 var curItem = ent != null ? ent.Item : item;
                 Native.POINT pt;
-                GetCursorPos(out pt);
+                Native.GetCursorPos(out pt);
 
                 // Keep TrayPanelWindow OPEN and softly highlight this icon with Windows 11 Fluent accent rim!
                 if (_activeRightClickTile != null && _activeRightClickTile != tile)
@@ -4340,8 +4636,6 @@ namespace LucDockApp
                         }
                         Topmost = true;
                         _openedAtUtc = DateTime.UtcNow;
-                        int m = (ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02) | (ushort)GetAsyncKeyState(0x04);
-                        _wasBtnDown = (m & 0x8000) != 0;
                         _nativeMenuOpen = false;
 
                         // Follow up with fast UIA checks in case the app only removed its tray icon without exiting
@@ -4392,11 +4686,7 @@ namespace LucDockApp
         [DllImport("user32.dll")]
         private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
-        [DllImport("user32.dll")]
-        private static extern short GetAsyncKeyState(int vKey);
 
-        [DllImport("user32.dll")]
-        private static extern bool GetCursorPos(out Native.POINT lpPoint);
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
@@ -4650,7 +4940,7 @@ namespace LucDockApp
             {
                 if (_closing) return;
                 Native.POINT pt;
-                if (!GetCursorPos(out pt)) return;
+                if (!Native.GetCursorPos(out pt)) return;
                 var src = PresentationSource.FromVisual(this);
                 double sx = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M11 : 1.0;
                 double sy = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M22 : 1.0;
@@ -4662,7 +4952,7 @@ namespace LucDockApp
                     ? _isParentHovered(x, y)
                     : (Math.Abs(x - _anchorCenterX) <= 44 && y >= _dockTopY - 24 && y <= SystemParameters.PrimaryScreenHeight);
 
-                int mask = (ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02);
+                int mask = (ushort)Native.GetAsyncKeyState(0x01) | (ushort)Native.GetAsyncKeyState(0x02);
                 bool anyDown = (mask & 0x8000) != 0;
                 bool anyClicked = (mask & 0x0001) != 0;
                 if (((anyDown && !_wasBtnDown) || anyClicked) && !inPopup && !inAnchor && (DateTime.UtcNow - _openedAtUtc).TotalMilliseconds > 140)
@@ -4689,7 +4979,7 @@ namespace LucDockApp
             Loaded += (s, e) =>
             {
                 _openedAtUtc = DateTime.UtcNow;
-                int initMask = (ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02);
+                int initMask = (ushort)Native.GetAsyncKeyState(0x01) | (ushort)Native.GetAsyncKeyState(0x02);
                 _wasBtnDown = (initMask & 0x8000) != 0;
                 PositionCentered();
                 Opacity = 0;
@@ -4937,17 +5227,21 @@ namespace LucDockApp
                         sg.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
                         sg.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
                         sg.DrawImage(full, new System.Drawing.Rectangle((targetW - sw) / 2, 0, sw, sh));
-                        using (var ms = new MemoryStream())
+                        // Direct LockBits -> BitmapSource.Create (zero PNG encode/decode CPU & MemoryStream overhead)
+                        var rect = new System.Drawing.Rectangle(0, 0, targetW, targetH);
+                        var bd = scaled.LockBits(rect, System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                        try
                         {
-                            scaled.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
-                            ms.Position = 0;
-                            var bi = new BitmapImage();
-                            bi.BeginInit();
-                            bi.CacheOption = BitmapCacheOption.OnLoad;
-                            bi.StreamSource = ms;
-                            bi.EndInit();
-                            bi.Freeze();
-                            return bi;
+                            var bs = BitmapSource.Create(
+                                targetW, targetH, 96, 96,
+                                PixelFormats.Pbgra32, null,
+                                bd.Scan0, bd.Stride * targetH, bd.Stride);
+                            bs.Freeze();
+                            return bs;
+                        }
+                        finally
+                        {
+                            scaled.UnlockBits(bd);
                         }
                     }
                 }
@@ -4976,17 +5270,12 @@ namespace LucDockApp
     // =========================================================================
     public class MediaSourcePickerWindow : Window
     {
-        [DllImport("user32.dll")]
-        private static extern short GetAsyncKeyState(int vKey);
 
-        [DllImport("user32.dll")]
-        private static extern bool GetCursorPos(out Native.POINT lpPoint);
 
         private readonly TranslateTransform _slideTf;
         private readonly ScaleTransform _scaleTf;
         private readonly bool _openAbove;
-        private readonly DispatcherTimer _outsideClickTimer;
-        private bool _wasBtnDown;
+        private readonly OutsideClickWatcher _outsideClickTimer;
         private DateTime _openedAtUtc = DateTime.UtcNow;
         private bool _closing;
 
@@ -5278,36 +5567,18 @@ namespace LucDockApp
             PreviewKeyDown += (s, e) => { if (e.Key == Key.Escape) { e.Handled = true; CloseSmooth(); } };
             Deactivated += (s, e) => { if ((DateTime.UtcNow - _openedAtUtc).TotalMilliseconds > 180) CloseSmooth(); };
 
-            _outsideClickTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(20) };
-            _outsideClickTimer.Tick += (s, e) =>
-            {
-                if (_closing) return;
-                int mask = (ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02) | (ushort)GetAsyncKeyState(0x04);
-                bool anyDown = (mask & 0x8000) != 0;
-                bool anyClicked = (mask & 0x0001) != 0;
-                if (((anyDown && !_wasBtnDown) || anyClicked) && (DateTime.UtcNow - _openedAtUtc).TotalMilliseconds > 140)
-                {
-                    Native.POINT pt;
-                    if (GetCursorPos(out pt))
-                    {
-                        var src = PresentationSource.FromVisual(this);
-                        double sx = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M11 : 1.0;
-                        double sy = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M22 : 1.0;
-                        double x = pt.X * sx;
-                        double y = pt.Y * sy;
-                        if (!(x >= Left + 6 && x <= Left + ActualWidth - 6 && y >= Top + 6 && y <= Top + ActualHeight - 6))
-                            CloseSmooth();
-                    }
-                }
-                _wasBtnDown = anyDown;
-            };
+            _outsideClickTimer = new OutsideClickWatcher(
+                this,
+                () => _closing,
+                () => _openedAtUtc,
+                CloseSmooth,
+                140.0,
+                6.0);
             Closed += (s, e) => _outsideClickTimer.Stop();
 
             Loaded += (s, e) =>
             {
                 _openedAtUtc = DateTime.UtcNow;
-                int initMask = (ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02) | (ushort)GetAsyncKeyState(0x04);
-                _wasBtnDown = (initMask & 0x8000) != 0;
 
                 double sw = SystemParameters.PrimaryScreenWidth;
                 double sh = SystemParameters.PrimaryScreenHeight;
@@ -5404,10 +5675,6 @@ namespace LucDockApp
     public class TaskOverviewWindow : Window
     {
         [DllImport("user32.dll")]
-        private static extern short GetAsyncKeyState(int vKey);
-        [DllImport("user32.dll")]
-        private static extern bool GetCursorPos(out Native.POINT lpPoint);
-        [DllImport("user32.dll")]
         private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
         private const uint WM_CLOSE = 0x0010;
 
@@ -5423,7 +5690,7 @@ namespace LucDockApp
         private readonly DockPrefs _prefs;
         private readonly TranslateTransform _slideTf;
         private readonly ScaleTransform _scaleTf;
-        private readonly DispatcherTimer _outsideClickTimer;
+        private readonly OutsideClickWatcher _outsideClickTimer;
         private readonly DispatcherTimer _hoverExpandTimer;
         private readonly StackPanel _gridHost;
         private readonly TextBlock _countBadgeText;
@@ -5443,7 +5710,6 @@ namespace LucDockApp
         private string _pendingHoverGroupKey;
         private DateTime _corridorEnteredAtUtc = DateTime.MinValue;
         private readonly Dictionary<string, Border> _groupTiles = new Dictionary<string, Border>(StringComparer.OrdinalIgnoreCase);
-        private bool _wasBtnDown;
         private DateTime _openedAtUtc = DateTime.UtcNow;
         private bool _closing;
 
@@ -5703,42 +5969,23 @@ namespace LucDockApp
                 CloseSmooth();
             };
 
-            _outsideClickTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(20) };
+            _outsideClickTimer = new OutsideClickWatcher(
+                this,
+                () => _closing,
+                () => _openedAtUtc,
+                CloseSmooth,
+                160.0,
+                6.0,
+                (x, y) => _childSwitcher != null && _childSwitcher.ContainsScreenPoint(x, y));
             Closed += (s, e) =>
             {
                 _outsideClickTimer.Stop();
                 if (_hoverExpandTimer != null) _hoverExpandTimer.Stop();
             };
-            _outsideClickTimer.Tick += (s, e) =>
-            {
-                if (_closing) return;
-                int mask = (ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02) | (ushort)GetAsyncKeyState(0x04);
-                bool anyDown = (mask & 0x8000) != 0;
-                bool anyClicked = (mask & 0x0001) != 0;
-                if (((anyDown && !_wasBtnDown) || anyClicked) && (DateTime.UtcNow - _openedAtUtc).TotalMilliseconds > 160)
-                {
-                    Native.POINT pt;
-                    if (GetCursorPos(out pt))
-                    {
-                        var src = PresentationSource.FromVisual(this);
-                        double sx = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M11 : 1.0;
-                        double sy = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M22 : 1.0;
-                        double x = pt.X * sx;
-                        double y = pt.Y * sy;
-                        bool inSelf = (x >= Left + 6 && x <= Left + ActualWidth - 6 && y >= Top + 6 && y <= Top + ActualHeight - 6);
-                        bool inChild = (_childSwitcher != null && _childSwitcher.ContainsScreenPoint(x, y));
-                        if (!inSelf && !inChild)
-                            CloseSmooth();
-                    }
-                }
-                _wasBtnDown = anyDown;
-            };
 
             Loaded += (s, e) =>
             {
                 _openedAtUtc = DateTime.UtcNow;
-                int initMask = (ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02) | (ushort)GetAsyncKeyState(0x04);
-                _wasBtnDown = (initMask & 0x8000) != 0;
 
                 double sw = SystemParameters.PrimaryScreenWidth;
                 double w = ActualWidth > 10 ? ActualWidth : Width;
@@ -5843,7 +6090,7 @@ namespace LucDockApp
         private bool IsCursorInsideSelfOrChild()
         {
             Native.POINT pt;
-            if (!GetCursorPos(out pt)) return false;
+            if (!Native.GetCursorPos(out pt)) return false;
             var src = PresentationSource.FromVisual(this);
             double sx = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M11 : 1.0;
             double sy = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M22 : 1.0;
@@ -6389,15 +6636,11 @@ namespace LucDockApp
 
     public class ImePickerWindow : Window
     {
-        [DllImport("user32.dll")]
-        private static extern short GetAsyncKeyState(int vKey);
-        [DllImport("user32.dll")]
-        private static extern bool GetCursorPos(out Native.POINT lpPoint);
 
         private readonly TranslateTransform _slideTf;
         private readonly ScaleTransform _scaleTf;
         private readonly bool _imeFromTop;
-        private readonly DispatcherTimer _outsideClickTimer;
+        private readonly OutsideClickWatcher _outsideClickTimer;
         private readonly DispatcherTimer _autoCloseTimer;
         private readonly StackPanel _body;
         private readonly List<ImeLayoutItem> _layouts;
@@ -6413,7 +6656,6 @@ namespace LucDockApp
         private readonly bool _isOsdMode;
         private readonly IntPtr _originalHkl;
         private bool _isNativeMode;
-        private bool _wasBtnDown;
         private DateTime _openedAtUtc = DateTime.UtcNow;
         private bool _closing;
 
@@ -6515,40 +6757,22 @@ namespace LucDockApp
             _autoCloseTimer = new DispatcherTimer();
             _autoCloseTimer.Tick += (s, e) => { _autoCloseTimer.Stop(); CloseSmooth(); };
 
-            _outsideClickTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(20) };
+            _outsideClickTimer = new OutsideClickWatcher(
+                this,
+                () => _closing,
+                () => _openedAtUtc,
+                CloseSmooth,
+                150.0,
+                8.0);
             Closed += (s, e) =>
             {
                 _autoCloseTimer.Stop();
                 _outsideClickTimer.Stop();
             };
-            _outsideClickTimer.Tick += (s, e) =>
-            {
-                if (_closing) return;
-                int mask = (ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02) | (ushort)GetAsyncKeyState(0x04);
-                bool anyDown = (mask & 0x8000) != 0;
-                bool anyClicked = (mask & 0x0001) != 0;
-                if (((anyDown && !_wasBtnDown) || anyClicked) && (DateTime.UtcNow - _openedAtUtc).TotalMilliseconds > 150)
-                {
-                    Native.POINT pt;
-                    if (GetCursorPos(out pt))
-                    {
-                        var src = PresentationSource.FromVisual(this);
-                        double sx = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M11 : 1.0;
-                        double sy = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M22 : 1.0;
-                        double x = pt.X * sx;
-                        double y = pt.Y * sy;
-                        if (x < Left + 8 || x > Left + ActualWidth - 8 || y < Top + 8 || y > Top + ActualHeight - 8)
-                            CloseSmooth();
-                    }
-                }
-                _wasBtnDown = anyDown;
-            };
 
             Loaded += (s, e) =>
             {
                 _openedAtUtc = DateTime.UtcNow;
-                int initMask = (ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02) | (ushort)GetAsyncKeyState(0x04);
-                _wasBtnDown = (initMask & 0x8000) != 0;
 
                 double sw = SystemParameters.PrimaryScreenWidth;
                 double sh = SystemParameters.PrimaryScreenHeight;
@@ -7033,8 +7257,6 @@ namespace LucDockApp
     // =========================================================================
     public class DisplayBrightnessWindow : Window
     {
-        [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
-        [DllImport("user32.dll")] private static extern bool GetCursorPos(out Native.POINT lpPoint);
 
         private static DisplayBrightnessWindow _activeInstance;
         public static bool IsAnyOpen { get { return _activeInstance != null && _activeInstance.IsVisible && !_activeInstance._closing; } }
@@ -7061,7 +7283,7 @@ namespace LucDockApp
         private readonly TranslateTransform _slideTf;
         private readonly ScaleTransform _scaleTf;
         private readonly StackPanel _monitorsHost;
-        private readonly DispatcherTimer _outsideClickTimer;
+        private readonly OutsideClickWatcher _outsideClickTimer;
         private readonly bool _isDark;
         private readonly Color _accentCol;
         private readonly Brush _mainBr;
@@ -7073,7 +7295,6 @@ namespace LucDockApp
         private readonly double _anchorRightX;
         private readonly double _anchorY;
         private readonly bool _fromTop;
-        private bool _wasBtnDown;
         private DateTime _openedAtUtc = DateTime.UtcNow;
         private bool _closing;
 
@@ -7197,36 +7418,18 @@ namespace LucDockApp
             PreviewKeyDown += (s, e) => { if (e.Key == Key.Escape) { e.Handled = true; CloseSmooth(); } };
             Deactivated += (s, e) => { if ((DateTime.UtcNow - _openedAtUtc).TotalMilliseconds > 220) CloseSmooth(); };
 
-            _outsideClickTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(20) };
+            _outsideClickTimer = new OutsideClickWatcher(
+                this,
+                () => _closing,
+                () => _openedAtUtc,
+                CloseSmooth,
+                160.0,
+                8.0);
             Closed += (s, e) => _outsideClickTimer.Stop();
-            _outsideClickTimer.Tick += (s, e) =>
-            {
-                if (_closing) return;
-                int mask = (ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02) | (ushort)GetAsyncKeyState(0x04);
-                bool anyDown = (mask & 0x8000) != 0;
-                bool anyClicked = (mask & 0x0001) != 0;
-                if (((anyDown && !_wasBtnDown) || anyClicked) && (DateTime.UtcNow - _openedAtUtc).TotalMilliseconds > 160)
-                {
-                    Native.POINT pt;
-                    if (GetCursorPos(out pt))
-                    {
-                        var src = PresentationSource.FromVisual(this);
-                        double sx = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M11 : 1.0;
-                        double sy = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M22 : 1.0;
-                        double x = pt.X * sx;
-                        double y = pt.Y * sy;
-                        if (x < Left + 8 || x > Left + ActualWidth - 8 || y < Top + 8 || y > Top + ActualHeight - 8)
-                            CloseSmooth();
-                    }
-                }
-                _wasBtnDown = anyDown;
-            };
 
             Loaded += (s, e) =>
             {
                 _openedAtUtc = DateTime.UtcNow;
-                int initMask = (ushort)GetAsyncKeyState(0x01) | (ushort)GetAsyncKeyState(0x02) | (ushort)GetAsyncKeyState(0x04);
-                _wasBtnDown = (initMask & 0x8000) != 0;
 
                 RepositionFlyout();
                 FluentMotion.PlayFlyoutEnter(this, _scaleTf, _slideTf, _fromTop ? -10 : 10, 175);

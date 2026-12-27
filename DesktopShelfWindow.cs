@@ -1096,6 +1096,7 @@ namespace LucDockApp
 
         private IntPtr _hwnd = IntPtr.Zero;
         private string _currentDir;
+        private string _lastRootDir;
         private string _activeCategory = "all"; // "all", "image", "doc", "media", "folder"
         private string _searchQuery = "";
         private bool _searchVisible;
@@ -1144,6 +1145,7 @@ namespace LucDockApp
             _onOpenShelfSettings = onOpenShelfSettings;
             _menuRes = FluentFlyoutTheme.BuildContextMenuResources(_prefs.Theme == "dark");
             _currentDir = GetRootDirectory();
+            _lastRootDir = _currentDir;
 
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
@@ -1248,8 +1250,12 @@ namespace LucDockApp
             }
 
             string root = GetRootDirectory();
-            if (string.IsNullOrEmpty(_currentDir) || !Directory.Exists(_currentDir))
+            if (!string.Equals(root, _lastRootDir, StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrEmpty(_currentDir) || !Directory.Exists(_currentDir))
+            {
                 _currentDir = root;
+                _lastRootDir = root;
+            }
 
             RebuildShellChrome();
             if (!IsVisible) Show();
@@ -2567,7 +2573,8 @@ namespace LucDockApp
                 {
                     if (e.Data.GetDataPresent(DataFormats.FileDrop))
                     {
-                        e.Effects = (Keyboard.Modifiers & ModifierKeys.Control) != 0 ? DragDropEffects.Copy : DragDropEffects.Move;
+                        bool copyEff = ShouldUseCopyDropEffect(e.Data, item.FullPath);
+                        e.Effects = copyEff ? DragDropEffects.Copy : DragDropEffects.Move;
                         card.BorderBrush = FrozenBrushCache.Get(_accentColor);
                         card.BorderThickness = new Thickness(2.2);
                         var up = new DoubleAnimation(1.07, TimeSpan.FromMilliseconds(110));
@@ -2581,7 +2588,8 @@ namespace LucDockApp
                 {
                     if (e.Data.GetDataPresent(DataFormats.FileDrop))
                     {
-                        e.Effects = (Keyboard.Modifiers & ModifierKeys.Control) != 0 ? DragDropEffects.Copy : DragDropEffects.Move;
+                        bool copyEff = ShouldUseCopyDropEffect(e.Data, item.FullPath);
+                        e.Effects = copyEff ? DragDropEffects.Copy : DragDropEffects.Move;
                         HideDropOverlay();
                         e.Handled = true;
                     }
@@ -2740,6 +2748,24 @@ namespace LucDockApp
         // =========================================================================
         // DRAG-IN, COPY/MOVE SAFETY, CLIPBOARD IMAGE PASTE, RENAME & RECYCLE BIN
         // =========================================================================
+        private static bool ShouldUseCopyDropEffect(IDataObject data, string targetDir)
+        {
+            if ((Keyboard.Modifiers & ModifierKeys.Control) != 0) return true;
+            try
+            {
+                var files = data.GetData(DataFormats.FileDrop) as string[];
+                if (files != null && files.Length > 0 && !string.IsNullOrEmpty(files[0]) && !string.IsNullOrEmpty(targetDir))
+                {
+                    string srcRoot = System.IO.Path.GetPathRoot(System.IO.Path.GetFullPath(files[0]));
+                    string dstRoot = System.IO.Path.GetPathRoot(System.IO.Path.GetFullPath(targetDir));
+                    if (!string.Equals(srcRoot, dstRoot, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
         private void OnShelfDragEnterOrOver(object sender, DragEventArgs e)
         {
             if (_isInternalDrag)
@@ -2750,7 +2776,7 @@ namespace LucDockApp
             }
             if (e.Data.GetDataPresent(DataFormats.FileDrop))
             {
-                bool copy = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
+                bool copy = ShouldUseCopyDropEffect(e.Data, _currentDir);
                 e.Effects = copy ? DragDropEffects.Copy : DragDropEffects.Move;
                 if (_dropOverlay != null)
                 {
@@ -2795,6 +2821,10 @@ namespace LucDockApp
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 string normTarget = System.IO.Path.GetFullPath(targetDir).TrimEnd('\\');
+                int okCount = 0;
+                int failCount = 0;
+                int skippedCount = 0;
+                string firstError = null;
                 foreach (var src in sources)
                 {
                     if (string.IsNullOrEmpty(src)) continue;
@@ -2813,28 +2843,84 @@ namespace LucDockApp
 
                         if (Directory.Exists(normSrc))
                         {
-                            if (!forceCopy && sameDrive) Directory.Move(normSrc, dst);
-                            else CopyDirectoryRecursive(normSrc, dst);
+                            if (!forceCopy && sameDrive)
+                            {
+                                Directory.Move(normSrc, dst);
+                                okCount++;
+                            }
+                            else
+                            {
+                                int beforeSkip = skippedCount;
+                                bool copiedRoot = CopyDirectoryRecursive(normSrc, dst, 0, ref skippedCount);
+                                if (copiedRoot) okCount++;
+                                else if (skippedCount == beforeSkip) skippedCount++;
+                            }
                         }
                         else if (File.Exists(normSrc))
                         {
-                            if (!forceCopy && sameDrive) File.Move(normSrc, dst);
-                            else File.Copy(normSrc, dst, false);
+                            if (!forceCopy && sameDrive)
+                            {
+                                File.Move(normSrc, dst);
+                                okCount++;
+                            }
+                            else if ((File.GetAttributes(normSrc) & FileAttributes.ReparsePoint) != 0)
+                            {
+                                skippedCount++;
+                            }
+                            else
+                            {
+                                File.Copy(normSrc, dst, false);
+                                okCount++;
+                            }
                         }
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        failCount++;
+                        if (firstError == null) firstError = System.IO.Path.GetFileName(src) + ": " + ex.Message;
+                        DiagLog.Error("Shelf.Transfer", src, ex);
+                    }
                 }
                 TriggerDebouncedRefresh();
+                if (failCount > 0 || skippedCount > 0)
+                {
+                    int capOk = okCount;
+                    int capFail = failCount;
+                    int capSkip = skippedCount;
+                    string capErr = firstError ?? "";
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        string msg = capFail > 0
+                            ? L10n.F("shelf_xfer_partial", capOk, capFail, capSkip, capErr)
+                            : L10n.F("shelf_xfer_skipped", capOk, capSkip);
+                        MessageBox.Show(msg, L10n.T("shelf_title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                    }));
+                }
             });
         }
 
-        private static void CopyDirectoryRecursive(string srcDir, string dstDir)
+        private static bool CopyDirectoryRecursive(string srcDir, string dstDir, int depth, ref int skippedCount)
         {
+            if (depth > 32) throw new IOException("Directory nesting depth limit exceeded.");
+            FileAttributes dirAttrs = File.GetAttributes(srcDir);
+            if ((dirAttrs & FileAttributes.ReparsePoint) != 0)
+            {
+                skippedCount++;
+                return false;
+            }
             Directory.CreateDirectory(dstDir);
             foreach (var f in Directory.GetFiles(srcDir))
+            {
+                if ((File.GetAttributes(f) & FileAttributes.ReparsePoint) != 0)
+                {
+                    skippedCount++;
+                    continue;
+                }
                 File.Copy(f, System.IO.Path.Combine(dstDir, System.IO.Path.GetFileName(f)), false);
+            }
             foreach (var d in Directory.GetDirectories(srcDir))
-                CopyDirectoryRecursive(d, System.IO.Path.Combine(dstDir, System.IO.Path.GetFileName(d)));
+                CopyDirectoryRecursive(d, System.IO.Path.Combine(dstDir, System.IO.Path.GetFileName(d)), depth + 1, ref skippedCount);
+            return true;
         }
 
         private static string MakeUniquePath(string dir, string fileName)
@@ -2974,8 +3060,23 @@ namespace LucDockApp
         {
             if (item == null || string.IsNullOrEmpty(item.FullPath)) return;
             string p = item.FullPath;
+            string name = item.DisplayName;
             if (string.Equals(_selectedPath, p, StringComparison.OrdinalIgnoreCase)) _selectedPath = null;
-            Native.SendFilesToRecycleBinAsync(new[] { p }, TriggerDebouncedRefresh);
+            Native.SendFilesToRecycleBinAsync(new[] { p }, (ok, err) =>
+            {
+                TriggerDebouncedRefresh();
+                if (!ok)
+                {
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        MessageBox.Show(
+                            L10n.F("shelf_del_fail", name, err ?? "aborted"),
+                            L10n.T("shelf_title"),
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Warning);
+                    }));
+                }
+            });
         }
 
         private static void CopyFileToClipboard(string path)

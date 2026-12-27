@@ -1,6 +1,7 @@
-param(
+﻿param(
     [string]$PatchZip = "",
     [string]$TargetDir = "",
+    [string]$ExpectedSha256 = "",
     [switch]$Silent
 )
 
@@ -37,25 +38,55 @@ function Show-Notice([string]$msg, [bool]$isError = $false) {
 function Get-LucDockExeVersion([string]$exeFile) {
     if ([string]::IsNullOrWhiteSpace($exeFile) -or -not (Test-Path -LiteralPath $exeFile)) { return "" }
     try {
+        # Safe metadata-only version lookup (never execute Assembly.Load on untrusted binaries)
+        $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exeFile)
+        if ($vi) {
+            if (-not [string]::IsNullOrWhiteSpace($vi.ProductVersion) -and $vi.ProductVersion -match '(\d+\.\d+\.\d+)') {
+                return $Matches[1]
+            }
+            if (-not [string]::IsNullOrWhiteSpace($vi.FileVersion) -and $vi.FileVersion -match '(\d+\.\d+\.\d+)') {
+                return $Matches[1]
+            }
+        }
         $bytes = [System.IO.File]::ReadAllBytes($exeFile)
         $txt = [System.Text.Encoding]::Unicode.GetString($bytes)
         $m = [regex]::Match($txt, '(?<!\d)(\d+\.\d+\.\d+)(?!\d)')
-        # Prefer explicit AppVersion via reflection in isolated read if possible
-        try {
-            $asm = [System.Reflection.Assembly]::Load($bytes)
-            $pt = $asm.GetType("LucDockApp.Program")
-            if (-not $pt) { $pt = $asm.GetType("MacDockApp.Program") }
-            if ($pt) {
-                $f = $pt.GetField("AppVersion")
-                if ($f) {
-                    $v = $f.GetValue($null)
-                    if ($v) { return [string]$v }
-                }
-            }
-        } catch {}
         if ($m.Success) { return $m.Groups[1].Value }
     } catch {}
     return ""
+}
+
+function Expand-ZipSafely([string]$zipPath, [string]$destDir) {
+    if (-not (Test-Path -LiteralPath $destDir)) {
+        New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+    }
+    $fullDest = [System.IO.Path]::GetFullPath($destDir)
+    if (-not $fullDest.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {
+        $fullDest += [System.IO.Path]::DirectorySeparatorChar
+    }
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+    try {
+        foreach ($entry in $archive.Entries) {
+            $relPath = $entry.FullName -replace '/', '\'
+            $targetPath = [System.IO.Path]::GetFullPath((Join-Path $fullDest $relPath))
+            if (-not $targetPath.StartsWith($fullDest, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw ("Blocked unsafe zip entry path (Zip Slip): " + $entry.FullName)
+            }
+            if ([string]::IsNullOrEmpty($entry.Name)) {
+                if (-not (Test-Path -LiteralPath $targetPath)) {
+                    New-Item -ItemType Directory -Path $targetPath -Force | Out-Null
+                }
+            } else {
+                $parentDir = Split-Path -Parent $targetPath
+                if (-not (Test-Path -LiteralPath $parentDir)) {
+                    New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+                }
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)
+            }
+        }
+    } finally {
+        $archive.Dispose()
+    }
 }
 
 function Resolve-InstalledLucDockDir([string]$fallbackDir) {
@@ -209,14 +240,35 @@ $stageDir = Join-Path $env:TEMP ("LucDock_PatchStage_" + [Guid]::NewGuid().ToStr
 $backupDir = Join-Path $baseDir ("patch_backup\" + (Get-Date -Format "yyyyMMdd_HHmmss"))
 
 try {
+    # Auto-detect companion .sha256 file when ExpectedSha256 is not explicitly supplied
+    if (-not $useUnpackedScriptDir -and [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+        $sidecarSha = $PatchZip + ".sha256"
+        if (Test-Path -LiteralPath $sidecarSha) {
+            $shaText = (Get-Content -LiteralPath $sidecarSha -Raw -Encoding UTF8).Trim()
+            if ($shaText -match '([A-Fa-f0-9]{64})') {
+                $ExpectedSha256 = $Matches[1]
+                Add-PatchLog ("Loaded companion SHA-256 checksum from: " + $sidecarSha)
+            } else {
+                throw ("Invalid .sha256 sidecar format: " + $sidecarSha)
+            }
+        }
+    }
+
     $srcRoot = ""
     if ($useUnpackedScriptDir) {
         $srcRoot = $scriptDir
     } else {
-        # Remove Mark-of-the-Web (Zone.Identifier) from downloaded zip so Win10 SmartScreen never stalls relaunch!
-        try { Unblock-File -LiteralPath $PatchZip -ErrorAction SilentlyContinue } catch {}
-        Add-PatchLog ("Extracting patch zip: " + $PatchZip)
-        [System.IO.Compression.ZipFile]::ExtractToDirectory($PatchZip, $stageDir)
+        if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+            $actualHash = (Get-FileHash -LiteralPath $PatchZip -Algorithm SHA256).Hash
+            if (-not ($actualHash -ieq $ExpectedSha256.Trim())) {
+                throw ("Patch SHA-256 mismatch! Expected=" + $ExpectedSha256.Trim() + " Actual=" + $actualHash)
+            }
+            Add-PatchLog ("Verified patch SHA-256: " + $actualHash)
+        } else {
+            Add-PatchLog "WARNING: No ExpectedSha256 or .sha256 sidecar supplied; relying on manifest/whitelist validation."
+        }
+        Add-PatchLog ("Safely extracting patch zip: " + $PatchZip)
+        Expand-ZipSafely $PatchZip $stageDir
         $srcRoot = $stageDir
         $topItems = @(Get-ChildItem -LiteralPath $stageDir)
         if ($topItems.Count -eq 1 -and $topItems[0].PSIsContainer) {
@@ -224,36 +276,87 @@ try {
         }
     }
 
-    # Unblock every file in staging
-    foreach ($sf in Get-ChildItem -LiteralPath $srcRoot -Recurse -File -ErrorAction SilentlyContinue) {
-        try { Unblock-File -LiteralPath $sf.FullName -ErrorAction SilentlyContinue } catch {}
+    # Optional manifest SHA-256 & product identity verification
+    $manifestPath = Join-Path $srcRoot "patch_manifest.json"
+    $manifestChecked = $false
+    if (Test-Path -LiteralPath $manifestPath) {
+        try {
+            $mf = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($mf -and $mf.PSObject.Properties['product'] -and -not [string]::IsNullOrWhiteSpace([string]$mf.product)) {
+                if ([string]$mf.product -ine "LucDock") {
+                    throw ("Manifest product mismatch: expected LucDock, got " + [string]$mf.product)
+                }
+            }
+            if ($mf -and $mf.PSObject.Properties['sha256'] -and $mf.sha256) {
+                foreach ($prop in $mf.sha256.PSObject.Properties) {
+                    $relCheck = ($prop.Name -replace '/', '\').TrimStart('\')
+                    $checkFile = [System.IO.Path]::GetFullPath((Join-Path $srcRoot $relCheck))
+                    $fullSrcRoot = [System.IO.Path]::GetFullPath($srcRoot)
+                    if (-not $checkFile.StartsWith($fullSrcRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        throw ("Manifest path traversal blocked: " + $prop.Name)
+                    }
+                    if (-not (Test-Path -LiteralPath $checkFile)) {
+                        throw ("Manifest integrity error: missing file " + $prop.Name)
+                    }
+                    $h = (Get-FileHash -LiteralPath $checkFile -Algorithm SHA256).Hash
+                    if (-not ($h -ieq ([string]$prop.Value).Trim())) {
+                        throw ("Manifest SHA-256 mismatch for " + $prop.Name)
+                    }
+                }
+                $manifestChecked = $true
+                Add-PatchLog "Verified patch_manifest.json file hashes."
+            }
+        } catch {
+            throw
+        }
     }
 
-    # Validate package contains recognizable LucDock payload
+    # Strict payload validation: official patch packages MUST include compiled LucDock.exe (source-only zips are rejected to avoid fake updates)
     $hasExe = Test-Path -LiteralPath (Join-Path $srcRoot "LucDock.exe")
-    $hasCs  = @(Get-ChildItem -LiteralPath $srcRoot -Filter "*.cs" -File -ErrorAction SilentlyContinue).Count -gt 0
-    $hasPs1 = @(Get-ChildItem -LiteralPath $srcRoot -Filter "*.ps1" -File -ErrorAction SilentlyContinue).Count -gt 0
-    if (-not $hasExe -and -not $hasCs -and -not $hasPs1) {
-        throw "The selected package does not contain valid LucDock update files (LucDock.exe / .cs / .ps1)."
+    if (-not $hasExe) {
+        throw "Patch package must contain compiled LucDock.exe. Source-only packages are not supported for patching; run build.ps1 first to build a release package."
     }
+
+    # Allowed root files & subdirectories whitelist to block untrusted binaries/scripts
+    $allowedRootFiles = @(
+        "lucdock.exe", "lucdock.cs", "controlpopups.cs", "widgetswindow.cs", "settingswindow.cs",
+        "desktopshelfwindow.cs", "nativetraybridge.cs", "lyricsengine.cs", "localization.cs",
+        "visualizerwindow.cs", "spotlightwindow.cs", "lucdock.csproj",
+        "portablesetup.ps1", "portablerestore.ps1", "applypatch.ps1", "build.ps1",
+        "readme.md", "license", "patch_manifest.json",
+        "一键打补丁更新.bat", "在新电脑一键卸载还原.bat", "在新电脑一键安装.bat"
+    )
+    $allowedSubDirs = @("icons")
+    $allowedIconExts = @(".png", ".ico", ".jpg", ".jpeg", ".webp", ".svg")
 
     $exePath = Join-Path $baseDir "LucDock.exe"
     $legacyExePath = Join-Path $baseDir "MacDock.exe"
+    $hadOldLucExe = Test-Path -LiteralPath $exePath
+    $hadOldLegacyExe = Test-Path -LiteralPath $legacyExePath
+    $oldExeHash = if ($hadOldLucExe) { try { (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash } catch { "" } } else { "" }
     $oldVer = Get-LucDockExeVersion $exePath
     if ([string]::IsNullOrWhiteSpace($oldVer)) { $oldVer = Get-LucDockExeVersion $legacyExePath }
     $srcVer = Get-LucDockExeVersion (Join-Path $srcRoot "LucDock.exe")
-    Add-PatchLog ("OldVersion=" + $oldVer + " -> IncomingVersion=" + $srcVer)
+    Add-PatchLog ("OldVersion=" + $oldVer + " -> IncomingVersion=" + $srcVer + " (ManifestChecked=" + $manifestChecked + ")")
 
     # 3. Protected user-data files/folders (NEVER overwritten or deleted!)
     $protectedFiles = @(
         "apps.json",
+        "apps.json.before_reset.bak",
         "prefs.json",
+        "prefs.json.before_reset.bak",
         "backup_local.json",
+        "backup_local.prev.json",
+        "backup_local.legacy.json",
+        "backup_local.other_pc.json",
+        "backup_local.corrupt.json",
+        "backup_local.restored.json",
         "known_apps.json",
         "todos.json",
         "fridge_notes.json",
         "last_boot_ms.txt",
         "lucdock_diag.log",
+        "lucdock_diag.log.old",
         "lucdock_diag.log.bak",
         "macdock_diag.log",
         "macdock_diag.log.bak",
@@ -267,11 +370,128 @@ try {
         "patch_backup"
     )
 
-    # 4. Back up existing program files before touching anything
-    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
-    foreach ($f in Get-ChildItem -LiteralPath $baseDir -File -ErrorAction SilentlyContinue) {
-        if ($protectedFiles -notcontains $f.Name.ToLowerInvariant()) {
-            Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $backupDir $f.Name) -Force
+    # Pre-build validated update plan BEFORE stopping processes or modifying disk
+    $plannedOps = New-Object System.Collections.ArrayList
+    foreach ($item in Get-ChildItem -LiteralPath $srcRoot -Recurse -File) {
+        $rel = $item.FullName.Substring($srcRoot.Length).TrimStart('\', '/')
+        $firstSeg = ($rel -split '[\\/]' | Select-Object -First 1).ToLowerInvariant()
+        $fileNameLow = $item.Name.ToLowerInvariant()
+
+        if ($protectedDirs -contains $firstSeg) { continue }
+        if ($rel -notmatch '[\\/]' -and ($protectedFiles -contains $fileNameLow)) { continue }
+        if ($firstSeg -eq "icons" -and $fileNameLow.StartsWith("custom_")) { continue }
+
+        if ($rel -notmatch '[\\/]') {
+            if ($allowedRootFiles -notcontains $fileNameLow) {
+                throw ("Blocked unexpected file in patch root: " + $rel)
+            }
+        } else {
+            if ($allowedSubDirs -notcontains $firstSeg) {
+                throw ("Blocked unexpected directory in patch package: " + $rel)
+            }
+            $extLow = [System.IO.Path]::GetExtension($fileNameLow)
+            if ($firstSeg -eq "icons" -and ($allowedIconExts -notcontains $extLow)) {
+                throw ("Blocked unexpected asset file in icons/: " + $rel)
+            }
+        }
+        [void]$plannedOps.Add([PSCustomObject]@{ Source = $item.FullName; RelPath = $rel; Dest = (Join-Path $baseDir $rel) })
+    }
+    if ($plannedOps.Count -eq 0) {
+        throw "No eligible LucDock files to apply in this patch package."
+    }
+
+    # 4. Back up EVERY existing target file (including subdirectories!) before touching anything
+    $backupFilesDir = Join-Path $backupDir "files"
+    New-Item -ItemType Directory -Path $backupFilesDir -Force | Out-Null
+    $backedUpRel = New-Object System.Collections.ArrayList
+    $createdDest = New-Object System.Collections.ArrayList
+    foreach ($op in $plannedOps) {
+        if (Test-Path -LiteralPath $op.Dest) {
+            $bkTarget = Join-Path $backupFilesDir $op.RelPath
+            $bkParent = Split-Path -Parent $bkTarget
+            if (-not (Test-Path -LiteralPath $bkParent)) { New-Item -ItemType Directory -Path $bkParent -Force | Out-Null }
+            Copy-Item -LiteralPath $op.Dest -Destination $bkTarget -Force
+            [void]$backedUpRel.Add($op.RelPath)
+        } else {
+            [void]$createdDest.Add($op.Dest)
+        }
+    }
+    $filesTouched = $false
+
+    function Invoke-PatchRollback([string]$reason) {
+        Add-PatchLog ("ROLLBACK TRIGGERED: " + $reason)
+        $cleanupErrors = New-Object System.Collections.ArrayList
+        $restoreErrors = New-Object System.Collections.ArrayList
+        $restarted = $false
+        $restoredPid = 0
+        try {
+            Get-Process -Name "LucDock" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Get-Process -Name "MacDock" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 400
+        } catch {}
+        foreach ($newF in $createdDest) {
+            try {
+                if (Test-Path -LiteralPath $newF) {
+                    Remove-Item -LiteralPath $newF -Force -ErrorAction Stop
+                    if (Test-Path -LiteralPath $newF) {
+                        [void]$cleanupErrors.Add("File still exists after cleanup: " + $newF)
+                    }
+                }
+            } catch {
+                $msg = "Cleanup failed for " + $newF + ": " + $_.Exception.Message
+                Add-PatchLog $msg
+                [void]$cleanupErrors.Add($msg)
+            }
+        }
+        foreach ($rel in $backedUpRel) {
+            $bkSrc = Join-Path $backupFilesDir $rel
+            $origDst = Join-Path $baseDir $rel
+            if (Test-Path -LiteralPath $bkSrc) {
+                try {
+                    Copy-FileWithRetry $bkSrc $origDst 6
+                    if (-not (Test-Path -LiteralPath $origDst)) {
+                        throw "Restored destination file is missing after copy."
+                    }
+                } catch {
+                    $msg = "Rollback copy failed for " + $rel + ": " + $_.Exception.Message
+                    Add-PatchLog $msg
+                    [void]$restoreErrors.Add($msg)
+                }
+            } else {
+                $msg = "Backup source missing for " + $rel
+                Add-PatchLog $msg
+                [void]$restoreErrors.Add($msg)
+            }
+        }
+        $rbExe = if ($hadOldLucExe -and (Test-Path -LiteralPath $exePath)) { $exePath } elseif ($hadOldLegacyExe -and (Test-Path -LiteralPath $legacyExePath)) { $legacyExePath } else { "" }
+        if (-not [string]::IsNullOrWhiteSpace($rbExe)) {
+            try {
+                $rbProc = Start-Process -FilePath $rbExe -WorkingDirectory $baseDir -PassThru -ErrorAction Stop
+                if ($null -ne $rbProc) {
+                    Start-Sleep -Milliseconds 1500
+                    $rbCheck = Get-Process -Id $rbProc.Id -ErrorAction SilentlyContinue
+                    if ($null -ne $rbCheck -and -not $rbCheck.HasExited) {
+                        $restarted = $true
+                        $restoredPid = $rbCheck.Id
+                        Add-PatchLog ("Rollback relaunch verified alive (PID=" + $restoredPid + ").")
+                    } else {
+                        Add-PatchLog "Rollback relaunched previous executable, but it exited within 1.5s."
+                    }
+                }
+            } catch {
+                Add-PatchLog ("Rollback relaunch failed: " + $_.Exception.Message)
+            }
+        } elseif (-not $hadOldLucExe -and -not $hadOldLegacyExe) {
+            $restarted = $true
+        }
+        $ok = ($cleanupErrors.Count -eq 0) -and ($restoreErrors.Count -eq 0) -and $restarted
+        Add-PatchLog ("ROLLBACK SUMMARY: Success=" + $ok + ", RestoreErrors=" + $restoreErrors.Count + ", CleanupErrors=" + $cleanupErrors.Count + ", Restarted=" + $restarted)
+        return [PSCustomObject]@{
+            Success       = $ok
+            CleanupErrors = @($cleanupErrors)
+            RestoreErrors = @($restoreErrors)
+            Restarted     = $restarted
+            RestoredPid   = $restoredPid
         }
     }
 
@@ -306,31 +526,92 @@ try {
     try { Stop-ScheduledTask -TaskName "LucDock_FastBoot" -ErrorAction SilentlyContinue } catch {}
     try { Stop-ScheduledTask -TaskName "MacDock_FastBoot" -ErrorAction SilentlyContinue } catch {}
 
-    # 6. Copy updated program files with retry (handles Win10 Defender brief scan lock!)
+    # 6. Copy validated program files with retry (atomic transaction: rollback on partial copy error!)
     $updatedCount = 0
-    foreach ($item in Get-ChildItem -LiteralPath $srcRoot -Recurse -File) {
-        $rel = $item.FullName.Substring($srcRoot.Length).TrimStart('\', '/')
-        $firstSeg = ($rel -split '[\\/]' | Select-Object -First 1).ToLowerInvariant()
-        $fileNameLow = $item.Name.ToLowerInvariant()
-
-        if ($protectedDirs -contains $firstSeg) { continue }
-        if ($rel -notmatch '[\\/]' -and ($protectedFiles -contains $fileNameLow)) { continue }
-
-        # Do not overwrite user-imported custom_* icons in icons\
-        if ($firstSeg -eq "icons" -and $fileNameLow.StartsWith("custom_")) { continue }
-
-        $dest = Join-Path $baseDir $rel
-        Copy-FileWithRetry $item.FullName $dest 10
+    $filesTouched = $true
+    foreach ($op in $plannedOps) {
+        Copy-FileWithRetry $op.Source $op.Dest 10
         $updatedCount++
     }
 
-    # Remove obsolete legacy binaries/files after upgrade to LucDock
+    $newVer = Get-LucDockExeVersion $exePath
+    $newExeHash = if (Test-Path -LiteralPath $exePath) { try { (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash } catch { "" } } else { "" }
+    Add-PatchLog ("Copied " + $updatedCount + " file(s). DiskVersionAfterCopy=" + $newVer + ", ExeChanged=" + ($oldExeHash -ne $newExeHash))
+
+    # 7. Launch patched LucDock with a patch-scoped ready EventWaitHandle (do NOT rely on MainWindowHandle since ShowInTaskbar=false)
+    $readyEventName = "LucDock_PatchReady_" + ([Guid]::NewGuid().ToString("N"))
+    $readyEvent = $null
+    $startedProc = $null
+    $healthyProc = $null
+    $readySignaled = $false
+    try {
+        $readyEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $readyEventName)
+        if (Test-Path -LiteralPath $exePath) {
+            $startedProc = Start-Process -FilePath $exePath -ArgumentList ("--ready-event=" + $readyEventName) -WorkingDirectory $baseDir -PassThru
+            Add-PatchLog ("Launched patched LucDock directly (PID=" + $startedProc.Id + ", ReadyEvent=" + $readyEventName + ").")
+        }
+
+        if ($null -ne $startedProc) {
+            $waitDeadline = (Get-Date).AddSeconds(8.0)
+            while ((Get-Date) -lt $waitDeadline) {
+                $pNow = Get-Process -Id $startedProc.Id -ErrorAction SilentlyContinue
+                if ($null -eq $pNow -or $pNow.HasExited) { break }
+                if ($readyEvent.WaitOne(250)) {
+                    $readySignaled = $true
+                    break
+                }
+            }
+            $pMid = Get-Process -Id $startedProc.Id -ErrorAction SilentlyContinue
+            if ($null -ne $pMid -and -not $pMid.HasExited) {
+                Start-Sleep -Milliseconds 1800
+                $pFinal = Get-Process -Id $startedProc.Id -ErrorAction SilentlyContinue
+                if ($null -ne $pFinal -and -not $pFinal.HasExited) {
+                    if (-not $readySignaled -and $readyEvent.WaitOne(0)) { $readySignaled = $true }
+                    $pathMatches = $true
+                    try {
+                        if ($pFinal.MainModule -and $pFinal.MainModule.FileName) {
+                            $pathMatches = ($pFinal.MainModule.FileName -ieq $exePath)
+                        }
+                    } catch {}
+                    if ($readySignaled -and $pathMatches) {
+                        $healthyProc = $pFinal
+                    } else {
+                        Add-PatchLog ("Health check incomplete: readySignaled=" + $readySignaled + ", pathMatches=" + $pathMatches)
+                    }
+                }
+            }
+        }
+    } finally {
+        if ($null -ne $readyEvent) {
+            try { $readyEvent.Dispose() } catch {}
+        }
+    }
+
+    if ($null -eq $healthyProc) {
+        if ($hadOldLucExe -or $hadOldLegacyExe) {
+            $rbRes = Invoke-PatchRollback "Patched LucDock failed startup ready-signal health check."
+            Flush-PatchLog $baseDir
+            if ($rbRes.Success) {
+                Show-Notice ("New build failed startup check and was automatically rolled back to the previous working version (PID: " + $rbRes.RestoredPid + ").`nSee patch_last.log for details.") $true
+                exit 2
+            } else {
+                $rbSummary = "RestoreErrors=" + $rbRes.RestoreErrors.Count + ", CleanupErrors=" + $rbRes.CleanupErrors.Count + ", OldExeRestarted=" + $rbRes.Restarted
+                Show-Notice ("New build failed startup check AND automatic rollback was incomplete (" + $rbSummary + ").`nManual backup files are preserved at:`n" + $backupFilesDir + "`nSee patch_last.log for details.") $true
+                exit 3
+            }
+        } else {
+            Flush-PatchLog $baseDir
+            Show-Notice "New build failed startup health check (no previous executable available for rollback).`nSee patch_last.log for details." $true
+            exit 2
+        }
+    }
+
+    # 8. Health check PASSED -> safe to remove obsolete legacy files, migrate startup task & sync live_snapshot
     foreach ($obsolete in @("MacDock.exe", "MacDock.cs", "LiquidGlassEngine.cs")) {
         $op = Join-Path $baseDir $obsolete
         if (Test-Path -LiteralPath $op) { Remove-Item -LiteralPath $op -Force -ErrorAction SilentlyContinue }
     }
 
-    # Migrate legacy MacDock_FastBoot startup task / Run key to LucDock_FastBoot seamlessly
     try {
         $oldTask = Get-ScheduledTask -TaskName "MacDock_FastBoot" -ErrorAction SilentlyContinue
         if ($oldTask) {
@@ -354,10 +635,6 @@ try {
         }
     } catch {}
 
-    # Verify LucDock.exe on disk actually updated!
-    $newVer = Get-LucDockExeVersion $exePath
-    Add-PatchLog ("Copied " + $updatedCount + " file(s). DiskVersionAfterCopy=" + $newVer)
-
     # Keep only the latest 3 patch backups
     $bkRoot = Join-Path $baseDir "patch_backup"
     if (Test-Path -LiteralPath $bkRoot) {
@@ -365,65 +642,15 @@ try {
             Select-Object -Skip 3 | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     }
 
-    # 7. Sync live_snapshot so one-click Restore / Re-Apply tracks the patched version
+    # Sync live_snapshot so one-click Restore / Re-Apply tracks the verified patched version
     $snapDir = Join-Path $baseDir "live_snapshot"
     if (Test-Path -LiteralPath $snapDir) {
-        foreach ($syncName in @("LucDock.exe", "ApplyPatch.ps1", "ApplyBeautify.ps1", "RestoreAll.ps1")) {
+        foreach ($syncName in @("LucDock.exe", "ApplyPatch.ps1", "PortableSetup.ps1", "PortableRestore.ps1")) {
             $fp = Join-Path $baseDir $syncName
             if (Test-Path -LiteralPath $fp) {
                 Copy-Item -LiteralPath $fp -Destination (Join-Path $snapDir $syncName) -Force -ErrorAction SilentlyContinue
             }
         }
-    }
-
-    # 8. Relaunch LucDock reliably (Task Scheduler first ONLY if matching & ready, with MANDATORY Start-Process fallback!)
-    $launchedViaTask = $false
-    try {
-        $task = Get-ScheduledTask -TaskName "LucDock_FastBoot" -ErrorAction SilentlyContinue
-        if ($task -and $task.Actions.Count -gt 0) {
-            $tExec = ($task.Actions[0].Execute).Trim().Trim('"')
-            if ($tExec -ieq $exePath) {
-                Start-ScheduledTask -TaskName "LucDock_FastBoot" -ErrorAction SilentlyContinue
-                Start-Sleep -Milliseconds 1200
-                if (@(Get-Process -Name "LucDock" -ErrorAction SilentlyContinue).Count -gt 0) {
-                    $launchedViaTask = $true
-                    Add-PatchLog "Relaunched via LucDock_FastBoot task."
-                } else {
-                    Add-PatchLog "LucDock_FastBoot did not spawn process within 1.2s; falling back to Start-Process."
-                }
-            }
-        }
-    } catch {}
-
-    if (-not $launchedViaTask -and (Test-Path -LiteralPath $exePath)) {
-        Start-Process -FilePath $exePath -WorkingDirectory $baseDir
-        Add-PatchLog "Relaunched directly via Start-Process."
-    }
-
-    # 9. Generous 5-second startup health check (prevents Win10 Defender cold-scan false rollbacks!)
-    $alive = @()
-    $waitDeadline = (Get-Date).AddSeconds(5.0)
-    while ((Get-Date) -lt $waitDeadline) {
-        $alive = @(Get-Process -Name "LucDock" -ErrorAction SilentlyContinue)
-        if ($alive.Count -gt 0) { break }
-        Start-Sleep -Milliseconds 250
-    }
-    if ($alive.Count -gt 0) {
-        # Ensure it stays alive for 1.2s (no immediate crash)
-        Start-Sleep -Milliseconds 1200
-        $alive = @(Get-Process -Name "LucDock" -ErrorAction SilentlyContinue)
-    }
-
-    if ($alive.Count -eq 0 -and ((Test-Path -LiteralPath (Join-Path $backupDir "LucDock.exe")) -or (Test-Path -LiteralPath (Join-Path $backupDir "MacDock.exe")))) {
-        Add-PatchLog "HEALTH CHECK FAILED -> Rolling back to previous version!"
-        foreach ($bk in Get-ChildItem -LiteralPath $backupDir -File -ErrorAction SilentlyContinue) {
-            Copy-FileWithRetry $bk.FullName (Join-Path $baseDir $bk.Name) 6
-        }
-        $rbExe = if (Test-Path -LiteralPath $exePath) { $exePath } else { $legacyExePath }
-        Start-Process -FilePath $rbExe -WorkingDirectory $baseDir
-        Flush-PatchLog $baseDir
-        Show-Notice "New build failed startup check and was automatically rolled back to the previous working version.`nSee patch_last.log for details." $true
-        exit 2
     }
 
     $verLine = if (-not [string]::IsNullOrWhiteSpace($oldVer) -and -not [string]::IsNullOrWhiteSpace($newVer)) {
@@ -432,14 +659,27 @@ try {
         "Version: v$newVer"
     } else { "" }
 
-    $pidInfo = if ($alive.Count -gt 0) { "PID: " + $alive[0].Id } else { "" }
+    $pidInfo = if ($null -ne $healthyProc) { "PID: " + $healthyProc.Id } else { "" }
     Flush-PatchLog $baseDir
     Show-Notice ("LucDock patch applied successfully!`n" + $verLine + "  " + $pidInfo + "`nTarget folder: " + $baseDir + "`nUpdated files: " + $updatedCount + "`nAll your Dock apps, preferences & custom icons were preserved.") $false
 }
 catch {
     Add-PatchLog ("ERROR: " + $_.Exception.ToString())
+    $rbNote = ""
+    if ($filesTouched) {
+        try {
+            $rbRes = Invoke-PatchRollback ("Exception during file apply: " + $_.Exception.Message)
+            if ($rbRes.Success) {
+                $rbNote = "`nAutomatic rollback succeeded (previous version restored)."
+            } else {
+                $rbNote = "`nWARNING: Automatic rollback was incomplete (RestoreErrors=" + $rbRes.RestoreErrors.Count + ", CleanupErrors=" + $rbRes.CleanupErrors.Count + ", Restarted=" + $rbRes.Restarted + "). Backup preserved at: " + $backupFilesDir
+            }
+        } catch {
+            $rbNote = "`nWARNING: Automatic rollback threw an exception: " + $_.Exception.Message
+        }
+    }
     Flush-PatchLog $baseDir
-    Show-Notice ("Patch update failed: " + $_.Exception.Message + "`nTarget folder: " + $baseDir) $true
+    Show-Notice ("Patch update failed: " + $_.Exception.Message + $rbNote + "`nTarget folder: " + $baseDir) $true
     exit 1
 }
 finally {

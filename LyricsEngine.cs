@@ -6,6 +6,7 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Web.Script.Serialization;
 
 namespace LucDockApp
@@ -57,6 +58,7 @@ namespace LucDockApp
             @"(?:(?<![a-z0-9])dj(?![a-z0-9])|(?<![a-z0-9])remix(?![a-z0-9])|(?<![a-z0-9])live(?![a-z0-9])|现场版?|演唱会|音乐节|伴奏|纯音乐|无人声|(?<![a-z0-9])instrumental(?![a-z0-9])|(?<![a-z0-9])karaoke(?![a-z0-9])|(?<![a-z0-9])off\s*vocal(?![a-z0-9])|加速版?|降调版?|升调版?|变速|(?<![a-z0-9])speed\s*up(?![a-z0-9])|(?<![a-z0-9])slowed(?![a-z0-9])|(?<![a-z0-9])nightcore(?![a-z0-9])|0\.\d+x|1\.\d+x|钢琴版|吉他版|八音盒|翻唱|(?<![a-z0-9])cover(?![a-z0-9])|片段|铃声|串烧|(?<![a-z0-9])mashup(?![a-z0-9])|电音版|唢呐版|戏腔版|女声版|男声版)",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex _coverHintRx = new Regex(@"(?:翻唱|(?<![a-z0-9])cover(?![a-z0-9]))", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex _multiSpaceRx = new Regex(@"\s+", RegexOptions.Compiled);
         private static bool _tlsInit;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
@@ -85,7 +87,44 @@ namespace LucDockApp
         {
             if (_tlsInit) return;
             _tlsInit = true;
-            try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls12; } catch { }
+            try
+            {
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls12;
+                if (ServicePointManager.DefaultConnectionLimit < 16) ServicePointManager.DefaultConnectionLimit = 16;
+                ServicePointManager.Expect100Continue = false;
+            }
+            catch { }
+        }
+
+        private const int MaxDiskCacheFiles = 400;
+        private const int TrimDiskCacheTarget = 300;
+        private static int _diskWriteCounter;
+        private static int _diskPruneInFlight;
+
+        private static void MaybePruneDiskCache()
+        {
+            int c = Interlocked.Increment(ref _diskWriteCounter);
+            if (c != 1 && (c % 25) != 0) return;
+            if (Interlocked.CompareExchange(ref _diskPruneInFlight, 1, 0) != 0) return;
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    string dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "lyrics_cache");
+                    if (!Directory.Exists(dir)) return;
+                    var di = new DirectoryInfo(dir);
+                    var files = di.GetFiles();
+                    if (files.Length <= MaxDiskCacheFiles) return;
+                    Array.Sort(files, (a, b) => b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc));
+                    for (int i = TrimDiskCacheTarget; i < files.Length; i++)
+                    {
+                        try { files[i].Delete(); } catch { }
+                    }
+                }
+                catch { }
+                finally { Interlocked.Exchange(ref _diskPruneInFlight, 0); }
+            });
         }
 
         private static string GetCachePath(string key)
@@ -109,7 +148,7 @@ namespace LucDockApp
             s = _trackLeadRx.Replace(s, "").Trim();
             s = _parenRx.Replace(s, " ").Trim();
             s = _prefixRx.Replace(s, "").Trim();
-            return string.IsNullOrWhiteSpace(s) ? raw.Trim() : Regex.Replace(s, @"\s+", " ");
+            return string.IsNullOrWhiteSpace(s) ? raw.Trim() : _multiSpaceRx.Replace(s, " ");
         }
 
         private static bool IsRemixOrVariantText(string text)
@@ -137,7 +176,7 @@ namespace LucDockApp
             var parts = s.Split(new[] { '/', ',', '&', '＆', '、', ';', '；', '×' }, StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length > 0) s = parts[0].Trim();
             s = _cvPrefixRx.Replace(s, "").Trim();
-            return Regex.Replace(s, @"\s+", " ");
+            return _multiSpaceRx.Replace(s, " ");
         }
 
         private static string Norm(string s)
@@ -435,8 +474,14 @@ namespace LucDockApp
             return "";
         }
 
-        public static SongLyrics FetchLyrics(string title, string artist, string album = "", double durationSec = 0, string localFilePath = "")
+        public static SongLyrics FetchLyrics(string title, string artist, string album = "", double durationSec = 0, string localFilePath = "", bool allowTranslation = true)
         {
+            return FetchLyrics(title, artist, album, durationSec, localFilePath, () => allowTranslation);
+        }
+
+        public static SongLyrics FetchLyrics(string title, string artist, string album, double durationSec, string localFilePath, Func<bool> allowTranslationProvider)
+        {
+            Func<bool> canTranslate = () => allowTranslationProvider == null || allowTranslationProvider();
             // Tier 1: Instant 100% offline local sidecar .lrc or embedded FLAC lyrics!
             if (!string.IsNullOrWhiteSpace(localFilePath))
             {
@@ -472,9 +517,9 @@ namespace LucDockApp
                     var disk = ser.Deserialize<SongLyrics>(File.ReadAllText(diskPath, Encoding.UTF8));
                     if (disk != null && disk.Lines != null && disk.Lines.Count > 0)
                     {
-                        if (!disk.HasTrans && NeedsChineseTranslation(disk))
+                        if (canTranslate() && !disk.HasTrans && NeedsChineseTranslation(disk))
                         {
-                            if (EnsureChineseTranslation(disk))
+                            if (EnsureChineseTranslation(disk, canTranslate))
                             {
                                 try { File.WriteAllText(diskPath, ser.Serialize(disk), Encoding.UTF8); } catch { }
                             }
@@ -559,9 +604,9 @@ namespace LucDockApp
 
             if (best != null && best.Lines != null && best.Lines.Count > 0)
             {
-                // Auto-fill Chinese translation for foreign songs when neither QQ Music nor NetEase had human tlyric!
-                if (!best.HasTrans && NeedsChineseTranslation(best))
-                    EnsureChineseTranslation(best);
+                // Auto-fill Chinese translation ONLY when user's live translation switch is still enabled
+                if (canTranslate() && !best.HasTrans && NeedsChineseTranslation(best))
+                    EnsureChineseTranslation(best, canTranslate);
 
                 best.Key = key;
                 StoreMemCache(key, localKey, best);
@@ -572,6 +617,7 @@ namespace LucDockApp
                     File.WriteAllText(cachePath, json, Encoding.UTF8);
                     if (!string.IsNullOrEmpty(localCachePath))
                         File.WriteAllText(localCachePath, json, Encoding.UTF8);
+                    MaybePruneDiskCache();
                 }
                 catch { }
             }
@@ -674,6 +720,13 @@ namespace LucDockApp
 
         public static bool EnsureChineseTranslation(SongLyrics lrc)
         {
+            return EnsureChineseTranslation(lrc, null);
+        }
+
+        public static bool EnsureChineseTranslation(SongLyrics lrc, Func<bool> shouldContinue)
+        {
+            Func<bool> isAllowed = () => shouldContinue == null || shouldContinue();
+            if (!isAllowed()) return false;
             if (lrc == null || lrc.Lines == null || lrc.Lines.Count == 0) return false;
             if (lrc.HasTrans) return true;
             if (!NeedsChineseTranslation(lrc)) return false;
@@ -694,6 +747,7 @@ namespace LucDockApp
             int idx = 0;
             while (idx < uniq.Count)
             {
+                if (!isAllowed()) return false;
                 var chunk = new List<string>();
                 int chars = 0;
                 while (idx < uniq.Count && chunk.Count < 16 && chars + uniq[idx].Length < 420)
@@ -704,9 +758,13 @@ namespace LucDockApp
                 }
                 if (chunk.Count == 0) chunk.Add(uniq[idx++]);
 
+                if (!isAllowed()) return false;
                 string translated = TranslateBatchGoogle(chunk);
                 if (string.IsNullOrWhiteSpace(translated))
+                {
+                    if (!isAllowed()) return false;
                     translated = TranslateBatchMyMemory(chunk, srcLang);
+                }
 
                 if (!string.IsNullOrWhiteSpace(translated))
                 {
@@ -721,6 +779,7 @@ namespace LucDockApp
                 }
             }
 
+            if (!isAllowed()) return false;
             if (map.Count == 0) return false;
             int filled = 0;
             for (int i = 0; i < lrc.Lines.Count; i++)
@@ -733,7 +792,7 @@ namespace LucDockApp
                     filled++;
                 }
             }
-            if (filled > 0)
+            if (filled > 0 && isAllowed())
             {
                 lrc.HasTrans = true;
                 if (!string.IsNullOrEmpty(lrc.Key))
@@ -765,7 +824,7 @@ namespace LucDockApp
             req.Method = "GET";
             req.Timeout = 4500;
             req.ReadWriteTimeout = 4500;
-            req.KeepAlive = false;
+            req.KeepAlive = true;
             req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
             req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
             if (!string.IsNullOrEmpty(referer)) req.Referer = referer;
@@ -791,7 +850,7 @@ namespace LucDockApp
             req.Method = "GET";
             req.Timeout = 4500;
             req.ReadWriteTimeout = 4500;
-            req.KeepAlive = false;
+            req.KeepAlive = true;
             req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
             req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
             if (!string.IsNullOrEmpty(referer)) req.Referer = referer;
@@ -965,7 +1024,7 @@ namespace LucDockApp
                 byte[] imgBytes = HttpGetBytes(picUrl, refUrl);
                 if (LooksLikeImageBytes(imgBytes))
                 {
-                    try { File.WriteAllBytes(cachePath, imgBytes); } catch { }
+                    try { File.WriteAllBytes(cachePath, imgBytes); MaybePruneDiskCache(); } catch { }
                     return imgBytes;
                 }
             }

@@ -69,6 +69,11 @@ namespace LucDockApp
             Record("WARN", tag, message, false);
         }
 
+        public static void Error(string tag, string message)
+        {
+            Record("ERR", tag, message ?? "", true);
+        }
+
         public static void Error(string tag, Exception ex)
         {
             if (ex == null) return;
@@ -363,12 +368,7 @@ namespace LucDockApp
                     continue;
                 }
                 string healed = TryRemapMissingPath(it.Path);
-                if (string.IsNullOrEmpty(healed))
-                {
-                    changed = true;
-                    continue;
-                }
-                if (!string.Equals(healed, it.Path, StringComparison.Ordinal))
+                if (!string.IsNullOrEmpty(healed) && !string.Equals(healed, it.Path, StringComparison.Ordinal))
                 {
                     it.Path = healed;
                     changed = true;
@@ -397,6 +397,12 @@ namespace LucDockApp
                 catch (Exception ex)
                 {
                     DiagLog.Error("AppsConfig.Load", jsonPath, ex);
+                    try
+                    {
+                        string bak = jsonPath + ".corrupt." + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".bak";
+                        File.Copy(jsonPath, bak, true);
+                    }
+                    catch { }
                     cfg = null;
                 }
             }
@@ -501,6 +507,7 @@ namespace LucDockApp
         public const uint ABM_REMOVE = 0x00000001;
         public const uint ABM_QUERYPOS = 0x00000002;
         public const uint ABM_SETPOS = 0x00000003;
+        public const uint ABM_GETSTATE = 0x00000004;
         public const uint ABM_SETSTATE = 0x0000000A;
         public const uint ABE_TOP = 1;
         public const int ABS_AUTOHIDE = 0x1;
@@ -538,6 +545,28 @@ namespace LucDockApp
 
         [DllImport("user32.dll")]
         public static extern bool GetCursorPos(out POINT lpPoint);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LASTINPUTINFO
+        {
+            public uint cbSize;
+            public uint dwTime;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+        public static uint GetIdleInputMs()
+        {
+            try
+            {
+                var info = new LASTINPUTINFO();
+                info.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+                if (!GetLastInputInfo(ref info)) return uint.MaxValue;
+                return unchecked((uint)Environment.TickCount - info.dwTime);
+            }
+            catch { return uint.MaxValue; }
+        }
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
@@ -1162,9 +1191,20 @@ namespace LucDockApp
 
         public static void SendFilesToRecycleBinAsync(string[] files, Action onDone)
         {
-            if (files == null || files.Length == 0) return;
+            SendFilesToRecycleBinAsync(files, (ok, err) => { if (onDone != null) onDone(); });
+        }
+
+        public static void SendFilesToRecycleBinAsync(string[] files, Action<bool, string> onCompleted)
+        {
+            if (files == null || files.Length == 0)
+            {
+                if (onCompleted != null) onCompleted(true, null);
+                return;
+            }
             ThreadPool.QueueUserWorkItem(_ =>
             {
+                bool ok = false;
+                string errMsg = null;
                 try
                 {
                     var op = new SHFILEOPSTRUCT();
@@ -1173,10 +1213,25 @@ namespace LucDockApp
                     op.pFrom = string.Join("\0", files) + "\0\0";
                     op.pTo = null;
                     op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION;
-                    SHFileOperation(ref op);
+                    int res = SHFileOperation(ref op);
+                    if (res == 0 && !op.fAnyOperationsAborted)
+                    {
+                        ok = true;
+                    }
+                    else
+                    {
+                        errMsg = op.fAnyOperationsAborted
+                            ? "Recycle Bin operation was aborted."
+                            : ("SHFileOperation failed with code 0x" + res.ToString("X"));
+                        DiagLog.Error("SendFilesToRecycleBin", errMsg);
+                    }
                 }
-                catch { }
-                if (onDone != null) onDone();
+                catch (Exception ex)
+                {
+                    errMsg = ex.Message;
+                    DiagLog.Error("SendFilesToRecycleBin", ex);
+                }
+                if (onCompleted != null) onCompleted(ok, errMsg);
             });
         }
 
@@ -1837,6 +1892,7 @@ namespace LucDockApp
             return null;
         }
 
+        private const int MaxPortableCacheEntries = 512;
         private static readonly Dictionary<string, string> _portableCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         public static string DesktopStashDir
@@ -1949,7 +2005,11 @@ namespace LucDockApp
                 }
             }
 
-            lock (_portableCache) { _portableCache[cacheKey] = found; }
+            lock (_portableCache)
+            {
+                if (_portableCache.Count >= MaxPortableCacheEntries) _portableCache.Clear();
+                _portableCache[cacheKey] = found;
+            }
             return found;
         }
 
@@ -2004,8 +2064,13 @@ namespace LucDockApp
                     }
                 }
                 catch { }
-                string[] commonPot = { @"D:\PotPlayer\PotPlayerMini64.exe", @"C:\Program Files\DAUM\PotPlayer\PotPlayerMini64.exe", @"C:\Program Files (x86)\DAUM\PotPlayer\PotPlayerMini.exe" };
-                foreach (var cp in commonPot) { if (File.Exists(cp)) return cp; }
+                string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+                string[] commonPot = {
+                    System.IO.Path.Combine(pf, @"DAUM\PotPlayer\PotPlayerMini64.exe"),
+                    System.IO.Path.Combine(pf86, @"DAUM\PotPlayer\PotPlayerMini.exe")
+                };
+                foreach (var cp in commonPot) { if (!string.IsNullOrEmpty(cp) && File.Exists(cp)) return cp; }
                 return FindInstalledApp("potplayer", "PotPlayerMini64.exe", "PotPlayer");
             }
             if (id.Contains("chrome")) return FindInstalledApp("chrome", "chrome.exe", "Google Chrome", "Chrome");
@@ -2923,8 +2988,53 @@ namespace LucDockApp
             return null;
         }
 
+        private static readonly object _atomicWriteLock = new object();
+        private static bool _initialTaskbarCaptured;
+        private static bool _initialTaskbarAutoHide;
+
+        public static void CaptureInitialTaskbarState()
+        {
+            if (_initialTaskbarCaptured) return;
+            _initialTaskbarCaptured = true;
+            try
+            {
+                string backupPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "backup_local.json");
+                if (File.Exists(backupPath))
+                {
+                    var ser = new JavaScriptSerializer();
+                    var map = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(backupPath, Encoding.UTF8));
+                    if (map != null && map.ContainsKey("TaskbarAutoHide") && map["TaskbarAutoHide"] is bool)
+                    {
+                        _initialTaskbarAutoHide = (bool)map["TaskbarAutoHide"];
+                        return;
+                    }
+                }
+            }
+            catch { }
+            try
+            {
+                IntPtr tray = FindWindow("Shell_TrayWnd", null);
+                if (tray != IntPtr.Zero)
+                {
+                    APPBARDATA abd = new APPBARDATA();
+                    abd.cbSize = Marshal.SizeOf(typeof(APPBARDATA));
+                    abd.hWnd = tray;
+                    IntPtr state = SHAppBarMessage(ABM_GETSTATE, ref abd);
+                    _initialTaskbarAutoHide = ((state.ToInt64() & ABS_AUTOHIDE) != 0);
+                }
+            }
+            catch { }
+        }
+
+        public static void RestoreOriginalTaskbarMode()
+        {
+            CaptureInitialTaskbarState();
+            SetTaskbarMode(_initialTaskbarAutoHide ? "autohide" : "normal");
+        }
+
         public static void SetTaskbarMode(string mode)
         {
+            CaptureInitialTaskbarState();
             IntPtr tray = FindWindow("Shell_TrayWnd", null);
             IntPtr sec = FindWindow("Shell_SecondaryTrayWnd", null);
             if (tray == IntPtr.Zero) return;
@@ -2969,28 +3079,42 @@ namespace LucDockApp
             }
         }
 
-        public static void SetRainmeterRunning(bool shouldRun)
+        public static void WriteAllTextAtomic(string path, string content, Encoding encoding = null)
         {
-            Process[] procs = null;
-            try
+            if (string.IsNullOrEmpty(path)) return;
+            Encoding enc = encoding ?? Encoding.UTF8;
+            lock (_atomicWriteLock)
             {
-                procs = Process.GetProcessesByName("Rainmeter");
-                if (!shouldRun)
+                string dir = System.IO.Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                    Directory.CreateDirectory(dir);
+                string tmp = path + "." + Process.GetCurrentProcess().Id + "." + Thread.CurrentThread.ManagedThreadId + ".tmp";
+                File.WriteAllText(tmp, content ?? "", enc);
+                try
                 {
-                    foreach (var p in procs)
+                    if (File.Exists(path))
                     {
-                        try { p.Kill(); } catch { }
+                        try
+                        {
+                            File.Replace(tmp, path, null, true);
+                            return;
+                        }
+                        catch
+                        {
+                            File.Copy(tmp, path, true);
+                        }
+                    }
+                    else
+                    {
+                        File.Move(tmp, path);
+                        return;
                     }
                 }
-                else if (procs.Length == 0)
+                finally
                 {
-                    string rm = @"C:\Program Files\Rainmeter\Rainmeter.exe";
-                    if (File.Exists(rm))
-                        Process.Start(new ProcessStartInfo(rm) { WorkingDirectory = @"C:\Program Files\Rainmeter", UseShellExecute = true });
+                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
                 }
             }
-            catch { }
-            finally { Native.DisposeProcesses(procs); }
         }
     }
 
@@ -4355,6 +4479,8 @@ namespace LucDockApp
 
         private readonly StackPanel _dockPanel;
         private readonly string _prefsPath;
+        private readonly string _readyEventName;
+        private bool _readyEventSignaled;
         private DockPrefs _prefs;
         private SettingsWindow _settingsWin;
         private bool _settingsHiddenByShowDesktop;
@@ -4458,13 +4584,28 @@ namespace LucDockApp
         private static readonly object _metaCacheLock = new object();
         private static readonly Dictionary<uint, PidMetaCacheEntry> _pidMetaCache = new Dictionary<uint, PidMetaCacheEntry>();
         private static readonly Dictionary<string, string> _exeDescCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<string> _ignoredWindowClasses = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+            "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow",
+            "Shell_InputSwitchTopLevelWindow", "NotifyIconOverflowWindow",
+            "TopLevelWindowForOverflowXamlIsland"
+        };
+        private static readonly HashSet<string> _ignoredProcessNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Rainmeter", "TranslucentTB", "TextInputHost", "SearchHost",
+            "StartMenuExperienceHost", "ShellExperienceHost",
+            "douyin_tray", "douyin_guard"
+        };
+        private int _fullscreenPollSkip;
 
-        public DockWindow(AppsConfig cfg, string jsonPath, string prefsPath, DockPrefs prefs)
+        public DockWindow(AppsConfig cfg, string jsonPath, string prefsPath, DockPrefs prefs, string readyEventName = null)
         {
             _cfg = cfg;
             _jsonPath = jsonPath;
             _prefsPath = prefsPath;
             _prefs = prefs;
+            _readyEventName = readyEventName;
             _taskbarMode = _prefs.TaskbarMode;
             _shellMode = _prefs.ShellMode;
             _smartAutoHide = _prefs.SmartAutoHide;
@@ -4568,9 +4709,6 @@ namespace LucDockApp
                 CacheRestCenters();
                 ApplyShellMode(_shellMode);
 
-                // Stop legacy Rainmeter cleanly since native zero-dependency widgets are built into LucDock
-                Native.SetRainmeterRunning(false);
-
                 string todosPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "todos.json");
                 Action onExternalPrefsChanged = () =>
                 {
@@ -4620,6 +4758,12 @@ namespace LucDockApp
                         Program.BootTimer.ElapsedMilliseconds.ToString());
                 }
                 catch { }
+
+                if (!_readyEventSignaled && !string.IsNullOrEmpty(_readyEventName))
+                {
+                    _readyEventSignaled = true;
+                    Program.SignalReadyEvent(_readyEventName);
+                }
             };
             Closed += (s, e) =>
             {
@@ -4733,41 +4877,70 @@ namespace LucDockApp
 
         private void OnPrefsUpdatedFromUI()
         {
-            string prevLang = L10n.CurrentCode;
-            L10n.SetLanguage(_prefs.Language);
-            bool langChanged = (prevLang != L10n.CurrentCode);
+            OnPrefsScopedChanged(PrefsChangeScope.All, true);
+        }
 
-            _smartAutoHide = _prefs.SmartAutoHide;
-            if (_taskbarMode != _prefs.TaskbarMode)
-                SwitchTaskbarMode(_prefs.TaskbarMode);
-
-            bool shellChanged = (_shellMode != _prefs.ShellMode);
-            _shellMode = _prefs.ShellMode;
-            if (shellChanged)
+        private void OnPrefsScopedChanged(PrefsChangeScope scope, bool saveNow)
+        {
+            if (scope == PrefsChangeScope.All)
             {
-                if (_shellMode == "topbar")
+                string prevLang = L10n.CurrentCode;
+                L10n.SetLanguage(_prefs.Language);
+                bool langChanged = (prevLang != L10n.CurrentCode);
+
+                _smartAutoHide = _prefs.SmartAutoHide;
+                if (_taskbarMode != _prefs.TaskbarMode)
+                    SwitchTaskbarMode(_prefs.TaskbarMode);
+
+                bool shellChanged = (_shellMode != _prefs.ShellMode);
+                _shellMode = _prefs.ShellMode;
+                if (shellChanged)
                 {
-                    if (_topBar == null) { _topBar = new TopBarWindow(_prefs, () => OpenSettings(), () => ToggleControlCenter(true), () => ToggleCalendarPanel(true)); _topBar.Show(); }
+                    if (_shellMode == "topbar")
+                    {
+                        if (_topBar == null) { _topBar = new TopBarWindow(_prefs, () => OpenSettings(), () => ToggleControlCenter(true), () => ToggleCalendarPanel(true)); _topBar.Show(); }
+                    }
+                    else
+                    {
+                        if (_topBar != null) { _topBar.Close(); _topBar = null; }
+                    }
                 }
-                else
+                else if (langChanged && _topBar != null)
                 {
-                    if (_topBar != null) { _topBar.Close(); _topBar = null; }
+                    _topBar.Close();
+                    _topBar = new TopBarWindow(_prefs, () => OpenSettings(), () => ToggleControlCenter(true), () => ToggleCalendarPanel(true));
+                    _topBar.Show();
                 }
+
+                ApplyVisualPrefs();
+                RebuildDockVisuals();
+                UpdateDockClockText();
+                if (_widgetsWin != null) _widgetsWin.RebuildWidgets();
+                if (_shelfWin != null) _shelfWin.ApplyPrefs();
+                if (_visualizerWin != null) _visualizerWin.ApplyPrefs();
             }
-            else if (langChanged && _topBar != null)
+            else if (scope == PrefsChangeScope.DockVisual)
             {
-                _topBar.Close();
-                _topBar = new TopBarWindow(_prefs, () => OpenSettings(), () => ToggleControlCenter(true), () => ToggleCalendarPanel(true));
-                _topBar.Show();
+                _smartAutoHide = _prefs.SmartAutoHide;
+                ApplyVisualPrefs();
+                RebuildDockVisuals();
+                UpdateDockClockText();
+                if (_visualizerWin != null) _visualizerWin.RepositionAboveDock();
+            }
+            else if (scope == PrefsChangeScope.Widgets)
+            {
+                if (_widgetsWin != null) _widgetsWin.RebuildWidgets();
+            }
+            else if (scope == PrefsChangeScope.Shelf)
+            {
+                if (_shelfWin != null) _shelfWin.ApplyPrefs();
+            }
+            else if (scope == PrefsChangeScope.Visualizer)
+            {
+                if (_visualizerWin != null) _visualizerWin.ApplyPrefs();
             }
 
-            ApplyVisualPrefs();
-            RebuildDockVisuals();
-            UpdateDockClockText();
-            if (_widgetsWin != null) _widgetsWin.RebuildWidgets();
-            if (_shelfWin != null) _shelfWin.ApplyPrefs();
-            if (_visualizerWin != null) _visualizerWin.ApplyPrefs();
-            _prefs.Save(_prefsPath);
+            if (saveNow) _prefs.Save(_prefsPath);
             WakeVSync();
         }
 
@@ -7469,41 +7642,15 @@ namespace LucDockApp
         {
             if (_prefs == null || !_prefs.MinimizeStartupWindows) return;
 
-            bool isFreshLogon = false;
+            // Only engage on an actual fresh OS boot (< 2.5 min uptime); avoid triggering after mid-session explorer.exe restarts
+            bool isFreshBoot = false;
             try
             {
-                // Condition 1: OS just booted (< 2.5 min uptime)
-                if (Native.GetTickCount64() < 150000UL) isFreshLogon = true;
-
-                // Condition 2: User just signed in (current user's explorer.exe started < 90s ago)
-                if (!isFreshLogon)
-                {
-                    int mySess;
-                    using (var cur = Process.GetCurrentProcess())
-                        mySess = cur.SessionId;
-                    Process[] exps = null;
-                    try
-                    {
-                        exps = Process.GetProcessesByName("explorer");
-                        foreach (var p in exps)
-                        {
-                            try
-                            {
-                                if (p.SessionId == mySess && (DateTime.Now - p.StartTime).TotalSeconds < 90.0)
-                                {
-                                    isFreshLogon = true;
-                                    break;
-                                }
-                            }
-                            catch { }
-                        }
-                    }
-                    finally { Native.DisposeProcesses(exps); }
-                }
+                if (Native.GetTickCount64() < 150000UL) isFreshBoot = true;
             }
             catch { }
 
-            if (!isFreshLogon) return;
+            if (!isFreshBoot) return;
 
             _bootSilentEndUtc = DateTime.UtcNow.AddSeconds(50);
             _bootSilentTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
@@ -7519,11 +7666,21 @@ namespace LucDockApp
                 // Honor user intent: if user explicitly clicked an app on the Dock just now, skip for a few seconds!
                 if (DateTime.UtcNow < _bootUserBypassUntilUtc) return;
 
+                IntPtr fgHwnd = Native.GetForegroundWindow();
+                bool userActiveRecently = Native.GetIdleInputMs() < 4000U;
+
                 var sbCls = new StringBuilder(128);
                 Native.EnumWindows((h, lp) =>
                 {
                     if (_bootMinimizedHwnds.Contains(h)) return true;
                     if (!Native.IsWindowVisible(h) || Native.IsIconic(h) || Native.IsWindowCloaked(h)) return true;
+
+                    // Never minimize a foreground window the user is actively interacting with or just launched
+                    if (userActiveRecently && h == fgHwnd)
+                    {
+                        _bootMinimizedHwnds.Add(h);
+                        return true;
+                    }
 
                     uint wpid;
                     Native.GetWindowThreadProcessId(h, out wpid);
@@ -7802,6 +7959,9 @@ namespace LucDockApp
 
         private void PollWindowsAsync()
         {
+            // Throttle background EnumWindows 4x (~1.7s) while Dock is completely hidden during fullscreen gaming/video
+            if (_isFullscreen && _smartAutoHide && Opacity < 0.02 && (++_fullscreenPollSkip % 4 != 0))
+                return;
             if (Interlocked.CompareExchange(ref _pollInFlight, 1, 0) != 0) return;
             var pinnedSnapshot = _cfg.Dock.Select(a => new { a.Name, a.Path }).ToList();
             uint selfPid = _selfPid;
@@ -7825,10 +7985,7 @@ namespace LucDockApp
                         sbClass.Clear();
                         Native.GetClassName(hwnd, sbClass, sbClass.Capacity);
                         string cls = sbClass.ToString();
-                        if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" ||
-                            cls == "Shell_SecondaryTrayWnd" || cls == "Windows.UI.Core.CoreWindow" ||
-                            cls == "XamlExplorerHostIslandWindow" || cls == "Shell_InputSwitchTopLevelWindow" ||
-                            cls == "NotifyIconOverflowWindow" || cls == "TopLevelWindowForOverflowXamlIsland")
+                        if (_ignoredWindowClasses.Contains(cls))
                             return true;
 
                         var meta = ResolvePidMetaCached(pid);
@@ -7836,14 +7993,7 @@ namespace LucDockApp
                         string procName = meta.ProcName;
 
                         // Ignore Rainmeter / TranslucentTB / system shells / tray preload helpers
-                        if (procName.Equals("Rainmeter", StringComparison.OrdinalIgnoreCase) ||
-                            procName.Equals("TranslucentTB", StringComparison.OrdinalIgnoreCase) ||
-                            procName.Equals("TextInputHost", StringComparison.OrdinalIgnoreCase) ||
-                            procName.Equals("SearchHost", StringComparison.OrdinalIgnoreCase) ||
-                            procName.Equals("StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase) ||
-                            procName.Equals("ShellExperienceHost", StringComparison.OrdinalIgnoreCase) ||
-                            procName.Equals("douyin_tray", StringComparison.OrdinalIgnoreCase) ||
-                            procName.Equals("douyin_guard", StringComparison.OrdinalIgnoreCase))
+                        if (_ignoredProcessNames.Contains(procName))
                             return true;
 
                         if (procName.Equals("explorer", StringComparison.OrdinalIgnoreCase) && cls != "CabinetWClass")
@@ -9057,21 +9207,65 @@ namespace LucDockApp
                 if (!isExplorerSlot && killPids.Count > 0)
                 {
                     var mQuit = new MenuItem { Header = L10n.T("m_quit_app") };
+                    var snapAlive = new List<IntPtr>(alive);
+                    var snapPids = new List<uint>(killPids);
                     mQuit.Click += (s, e) =>
                     {
+                        // 1. 先尝试正常请求所有窗口关闭，避免丢失未保存文档
+                        foreach (var h in snapAlive)
+                            Native.SmartCloseWindowAsync(h, null);
+
                         ThreadPool.QueueUserWorkItem(_ =>
                         {
-                            foreach (var pid in killPids)
+                            Thread.Sleep(1500);
+                            var stubborn = new List<uint>();
+                            foreach (var pid in snapPids)
                             {
                                 try
                                 {
                                     using (var p = Process.GetProcessById((int)pid))
-                                        p.Kill();
+                                    {
+                                        if (!p.HasExited) stubborn.Add(pid);
+                                    }
                                 }
                                 catch { }
                             }
-                            Thread.Sleep(220);
-                            Dispatcher.BeginInvoke(new Action(PollWindowsAsync));
+                            if (stubborn.Count == 0)
+                            {
+                                Dispatcher.BeginInvoke(new Action(PollWindowsAsync));
+                                return;
+                            }
+                            Dispatcher.BeginInvoke(new Action(() =>
+                            {
+                                var res = MessageBox.Show(
+                                    L10n.T("dlg_quit_stubborn"),
+                                    L10n.T("m_quit_app"),
+                                    MessageBoxButton.YesNo,
+                                    MessageBoxImage.Warning);
+                                if (res == MessageBoxResult.Yes)
+                                {
+                                    ThreadPool.QueueUserWorkItem(__ =>
+                                    {
+                                        foreach (var pid in stubborn)
+                                        {
+                                            try
+                                            {
+                                                using (var p = Process.GetProcessById((int)pid))
+                                                {
+                                                    if (!p.HasExited) p.Kill();
+                                                }
+                                            }
+                                            catch (Exception ex) { DiagLog.Error("ForceQuitApp", ex); }
+                                        }
+                                        Thread.Sleep(220);
+                                        Dispatcher.BeginInvoke(new Action(PollWindowsAsync));
+                                    });
+                                }
+                                else
+                                {
+                                    PollWindowsAsync();
+                                }
+                            }));
                         });
                     };
                     cm.Items.Add(mQuit);
@@ -9241,7 +9435,8 @@ namespace LucDockApp
                     _prefs.CalendarShowFestivals = def.CalendarShowFestivals;
                     OnPrefsUpdatedFromUI();
                 },
-                ExitCleanly);
+                ExitCleanly,
+                OnPrefsScopedChanged);
             if (initialTab >= 0) _settingsWin.SelectTab(initialTab);
             _settingsWin.StateChanged += (s, e) => UpdateSlotIndicators();
             _settingsWin.IsVisibleChanged += (s, e) => UpdateSlotIndicators();
@@ -9312,7 +9507,7 @@ namespace LucDockApp
             if (_shelfWin != null) { _shelfWin.Close(); _shelfWin = null; }
             if (_visualizerWin != null) { _visualizerWin.Close(); _visualizerWin = null; }
             NativeTrayBridge.RestoreAllRegions();
-            Native.SetTaskbarMode("normal");
+            Native.RestoreOriginalTaskbarMode();
             Application.Current.Shutdown();
         }
 
@@ -9468,15 +9663,23 @@ namespace LucDockApp
         {
             string overrideMode = null;
             string overrideShell = null;
+            string readyEventName = null;
             foreach (var arg in args)
             {
                 if (arg.StartsWith("--mode=")) overrideMode = arg.Substring(7).ToLowerInvariant();
                 else if (arg.StartsWith("--shell=")) overrideShell = arg.Substring(8).ToLowerInvariant();
+                else if (arg.StartsWith("--ready-event=", StringComparison.OrdinalIgnoreCase))
+                {
+                    string cand = arg.Substring(14).Trim();
+                    if (IsSafeEventName(cand)) readyEventName = cand;
+                    else DiagLog.Warn("ReadyEvent", "Ignored invalid --ready-event name");
+                }
                 else if (arg.StartsWith("--apply-patch=", StringComparison.OrdinalIgnoreCase))
                 {
                     string patchZip = arg.Substring(14).Trim('"');
                     string ps1 = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ApplyPatch.ps1");
-                    if (File.Exists(ps1) && !string.IsNullOrWhiteSpace(patchZip))
+                    if (File.Exists(ps1) && IsSafeFileArg(patchZip) && File.Exists(patchZip) &&
+                        patchZip.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
                     {
                         try
                         {
@@ -9484,7 +9687,11 @@ namespace LucDockApp
                                 "-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + "\" -PatchZip \"" + patchZip + "\"")
                             { UseShellExecute = true });
                         }
-                        catch { }
+                        catch (Exception ex) { DiagLog.Error("PatchLaunch", ex); }
+                    }
+                    else
+                    {
+                        DiagLog.Warn("PatchLaunch", "Skipped invalid patch path or missing ApplyPatch.ps1");
                     }
                     return;
                 }
@@ -9500,7 +9707,7 @@ namespace LucDockApp
                 else if (arg == "--shell-topbar") { Signal("LucDock_ShellTopBar"); return; }
                 else if (arg == "--shell-dockbar") { Signal("LucDock_ShellDockBar"); return; }
                 else if (arg == "--exit") { Signal("LucDock_Exit"); return; }
-                else if (arg == "--restore") { NativeTrayBridge.RestoreAllRegions(); Native.SetTaskbarMode("normal"); return; }
+                else if (arg == "--restore") { SafeRestoreDesktopShell(); return; }
             }
 
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
@@ -9516,11 +9723,66 @@ namespace LucDockApp
             using (var mutex = new Mutex(true, "LucDock_SingleInstance_Mutex", out createdNew))
             {
                 if (!createdNew) return;
+                AppDomain.CurrentDomain.UnhandledException += (s, e) =>
+                {
+                    var ex = e.ExceptionObject as Exception;
+                    if (ex != null) DiagLog.Error("UnhandledException", ex);
+                    SafeRestoreDesktopShell();
+                };
                 var app = new Application();
-                app.Exit += (s, e) => Native.SetTaskbarMode("normal");
-                var dock = new DockWindow(cfg, jsonPath, prefsPath, prefs);
+                app.DispatcherUnhandledException += (s, e) =>
+                {
+                    DiagLog.Error("DispatcherUnhandledException", e.Exception);
+                    SafeRestoreDesktopShell();
+                };
+                app.Exit += (s, e) => SafeRestoreDesktopShell();
+                var dock = new DockWindow(cfg, jsonPath, prefsPath, prefs, readyEventName);
                 app.Run(dock);
             }
+        }
+
+        private static bool IsSafeEventName(string name)
+        {
+            if (string.IsNullOrEmpty(name) || name.Length > 64) return false;
+            for (int i = 0; i < name.Length; i++)
+            {
+                char c = name[i];
+                bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') || c == '_' || c == '-';
+                if (!ok) return false;
+            }
+            return true;
+        }
+
+        internal static void SignalReadyEvent(string name)
+        {
+            if (!IsSafeEventName(name)) return;
+            try
+            {
+                EventWaitHandle ev;
+                if (EventWaitHandle.TryOpenExisting(name, out ev) && ev != null)
+                {
+                    using (ev) ev.Set();
+                }
+            }
+            catch (Exception ex) { DiagLog.Error("ReadyEvent", ex); }
+        }
+
+        private static bool IsSafeFileArg(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            for (int i = 0; i < path.Length; i++)
+            {
+                char c = path[i];
+                if (c == '"' || c == '\r' || c == '\n' || c == '\0') return false;
+            }
+            return true;
+        }
+
+        private static void SafeRestoreDesktopShell()
+        {
+            try { NativeTrayBridge.RestoreAllRegions(); } catch (Exception ex) { DiagLog.Error("RestoreRegions", ex); }
+            try { Native.RestoreOriginalTaskbarMode(); } catch (Exception ex) { DiagLog.Error("RestoreTaskbar", ex); }
         }
 
         private static void Signal(string name)

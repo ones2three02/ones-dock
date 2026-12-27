@@ -716,11 +716,55 @@ namespace LucDockApp
             return progman;
         }
 
+        private sealed class SpectrumVisualHost : FrameworkElement
+        {
+            private readonly DrawingVisual _visual = new DrawingVisual();
+
+            public SpectrumVisualHost()
+            {
+                IsHitTestVisible = false;
+                AddVisualChild(_visual);
+                AddLogicalChild(_visual);
+            }
+
+            protected override int VisualChildrenCount { get { return 1; } }
+
+            protected override Visual GetVisualChild(int index)
+            {
+                if (index != 0) throw new ArgumentOutOfRangeException("index");
+                return _visual;
+            }
+
+            public void RenderBars(int count, double[] xs, double[] heights, double[] ys, SolidColorBrush[] brushes, double barW)
+            {
+                double r = barW * 0.5;
+                using (DrawingContext dc = _visual.RenderOpen())
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        dc.DrawRoundedRectangle(brushes[i], null, new Rect(xs[i], ys[i], barW, heights[i]), r, r);
+                    }
+                }
+            }
+
+            public void Clear()
+            {
+                using (DrawingContext dc = _visual.RenderOpen()) { }
+            }
+        }
+
         private readonly DockPrefs _prefs;
         private readonly WasapiSpectrumEngine _dsp;
         private readonly Canvas _barCanvas;
-        private readonly Rectangle[] _bars = new Rectangle[TotalBars];
+        private readonly SpectrumVisualHost _barHost;
         private readonly SolidColorBrush[] _barBrushes = new SolidColorBrush[TotalBars];
+        private readonly double[] _barX = new double[TotalBars];
+        private readonly double[] _lastBarH = new double[TotalBars];
+        private readonly double[] _lastBarY = new double[TotalBars];
+        private readonly Color[] _lastBarColors = new Color[TotalBars];
+        private double _barWidth = 3.6;
+        private Color _lastWaveColA;
+        private Color _lastWaveColB;
         private readonly Polyline _waveLine;
         private readonly Polyline _waveGlow;
         private readonly PointCollection _wavePoints = new PointCollection(TotalBars);
@@ -768,29 +812,21 @@ namespace LucDockApp
             // 36 ultra-clean rounded pill bars (centered horizontally)
             _barCanvas = new Canvas { Width = 310, Height = 52, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 18), IsHitTestVisible = false };
 
-            double barW = 3.6;
+            _barWidth = 3.6;
             double gap = 4.6;
-            double totalW = TotalBars * barW + (TotalBars - 1) * gap;
+            double totalW = TotalBars * _barWidth + (TotalBars - 1) * gap;
             double startX = (310.0 - totalW) * 0.5;
 
             for (int i = 0; i < TotalBars; i++)
             {
-                var br = new SolidColorBrush(Color.FromRgb(56, 189, 248));
-                _barBrushes[i] = br;
-                var r = new Rectangle
-                {
-                    Width = barW,
-                    Height = 3.6,
-                    RadiusX = barW * 0.5,
-                    RadiusY = barW * 0.5,
-                    Fill = br,
-                    SnapsToDevicePixels = false
-                };
-                Canvas.SetLeft(r, startX + i * (barW + gap));
-                Canvas.SetTop(r, 24.0);
-                _bars[i] = r;
-                _barCanvas.Children.Add(r);
+                _barBrushes[i] = new SolidColorBrush(Color.FromRgb(56, 189, 248));
+                _barX[i] = startX + i * (_barWidth + gap);
+                _lastBarH[i] = 3.6;
+                _lastBarY[i] = 24.0;
+                _lastBarColors[i] = Color.FromRgb(56, 189, 248);
             }
+            _barHost = new SpectrumVisualHost { Width = 310, Height = 52 };
+            _barCanvas.Children.Add(_barHost);
 
             // Optional silk wave mode polylines (pre-allocated zero-GC gradient & points!)
             _waveGrad = new LinearGradientBrush(_curColorB, _curColorA, new Point(0, 0), new Point(0.5, 0)) { SpreadMethod = GradientSpreadMethod.Reflect };
@@ -957,16 +993,15 @@ namespace LucDockApp
             Height = clampedH + 26.0;
             _barCanvas.Width = clampedW;
             _barCanvas.Height = clampedH + 4.0;
+            _barHost.Width = clampedW;
+            _barHost.Height = clampedH + 4.0;
 
             // Proportionally refine bar thickness & distribute 36 bars cleanly edge-to-edge across the chosen width
-            double barW = Math.Max(3.2, Math.Min(6.8, clampedW / 84.0));
-            double step = (clampedW - barW) / (TotalBars - 1);
+            _barWidth = Math.Max(3.2, Math.Min(6.8, clampedW / 84.0));
+            double step = (clampedW - _barWidth) / (TotalBars - 1);
             for (int i = 0; i < TotalBars; i++)
             {
-                _bars[i].Width = barW;
-                _bars[i].RadiusX = barW * 0.5;
-                _bars[i].RadiusY = barW * 0.5;
-                Canvas.SetLeft(_bars[i], i * step);
+                _barX[i] = i * step;
             }
 
             double shelfH = (_prefs != null ? _prefs.IconSize : 46.0) + 30.0;
@@ -991,8 +1026,8 @@ namespace LucDockApp
             string style = (_prefs != null && !string.IsNullOrEmpty(_prefs.WidgetVisualizerStyle)) ? _prefs.WidgetVisualizerStyle : "mirror";
             bool isWave = (style == "wave");
 
-            for (int i = 0; i < TotalBars; i++)
-                _bars[i].Visibility = isWave ? Visibility.Collapsed : Visibility.Visible;
+            _barHost.Visibility = isWave ? Visibility.Collapsed : Visibility.Visible;
+            if (isWave) _barHost.Clear();
             _waveLine.Visibility = isWave ? Visibility.Visible : Visibility.Collapsed;
             _waveGlow.Visibility = isWave ? Visibility.Visible : Visibility.Collapsed;
 
@@ -1142,12 +1177,13 @@ namespace LucDockApp
                     double y = (canvasH - 4.0) - amp * (maxH - 4.0);
                     _wavePoints[i] = new Point(x, y);
                 }
-                _waveGrad.GradientStops[0].Color = _curColorB;
-                _waveGrad.GradientStops[1].Color = _curColorA;
+                if (_lastWaveColB != _curColorB) { _lastWaveColB = _curColorB; _waveGrad.GradientStops[0].Color = _curColorB; }
+                if (_lastWaveColA != _curColorA) { _lastWaveColA = _curColorA; _waveGrad.GradientStops[1].Color = _curColorA; }
                 return;
             }
 
             bool centeredMirror = (style == "mirror");
+            bool dirty = false;
             for (int i = 0; i < TotalBars; i++)
             {
                 // Symmetrical from center outward: index 0 (bass) at center, index 17 (treble shimmer) at edges!
@@ -1155,17 +1191,33 @@ namespace LucDockApp
                 double amp = Math.Min(1.0, _halfBands[bIdx] * gain);
                 double h = minH + amp * (maxH - minH);
 
-                var rect = _bars[i];
-                if (Math.Abs(rect.Height - h) > 0.04) rect.Height = h;
-                double topY = centeredMirror ? ((canvasH - h) * 0.5) : ((canvasH - 2.0) - h);
-                if (Math.Abs(Canvas.GetTop(rect) - topY) > 0.04) Canvas.SetTop(rect, topY);
+                if (Math.Abs(_lastBarH[i] - h) > 0.2)
+                {
+                    _lastBarH[i] = h;
+                    dirty = true;
+                }
+                double topY = centeredMirror ? ((canvasH - _lastBarH[i]) * 0.5) : ((canvasH - 2.0) - _lastBarH[i]);
+                if (Math.Abs(_lastBarY[i] - topY) > 0.2)
+                {
+                    _lastBarY[i] = topY;
+                    dirty = true;
+                }
 
-                // Smooth radial color interpolation from album Primary (center) -> Secondary (wings) + zero-GC brush update!
+                // Smooth radial color interpolation from album Primary (center) -> Secondary (wings)
                 double distNorm = (double)bIdx / (HalfCount - 1);
                 Color barCol = LerpColor(_curColorA, _curColorB, distNorm);
                 byte alpha = (byte)Math.Round(165 + 90 * Math.Min(1.0, amp * 1.2 + _dsp.BeatIntensity * 0.25));
                 Color nextCol = Color.FromArgb(alpha, barCol.R, barCol.G, barCol.B);
-                if (_barBrushes[i].Color != nextCol) _barBrushes[i].Color = nextCol;
+                if (_lastBarColors[i] != nextCol)
+                {
+                    _lastBarColors[i] = nextCol;
+                    _barBrushes[i].Color = nextCol;
+                    dirty = true;
+                }
+            }
+            if (dirty)
+            {
+                _barHost.RenderBars(TotalBars, _barX, _lastBarH, _lastBarY, _barBrushes, _barWidth);
             }
         }
     }
