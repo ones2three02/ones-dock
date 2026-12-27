@@ -1,0 +1,95 @@
+name: Windows Build & Static Checks
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate PowerShell scripts syntax
+        shell: pwsh
+        run: |
+          $errors = @()
+          $scripts = @(Get-ChildItem -Filter '*.ps1' -File)
+          if (Test-Path -LiteralPath 'tests') {
+            $scripts += @(Get-ChildItem -LiteralPath 'tests' -Filter '*.ps1' -File)
+          }
+          foreach ($f in $scripts) {
+            $tokens = $null
+            $parseErrors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$parseErrors)
+            if ($parseErrors -and $parseErrors.Count -gt 0) {
+              foreach ($pe in $parseErrors) {
+                $errors += "$($f.Name):$($pe.Extent.StartLineNumber): $($pe.Message)"
+              }
+            }
+          }
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_ }
+            exit 1
+          }
+          Write-Host "All $($scripts.Count) PowerShell scripts parsed cleanly."
+
+      - name: Verify L10n keys referenced in C# sources
+        shell: pwsh
+        run: |
+          $loc = Get-Content -LiteralPath 'Localization.cs' -Raw -Encoding UTF8
+          $defined = [System.Collections.Generic.HashSet[string]]::new()
+          foreach ($m in [regex]::Matches($loc, '\{\s*"([^"]+)"\s*,\s*new\[\]')) {
+            [void]$defined.Add($m.Groups[1].Value)
+          }
+          $missing = @()
+          foreach ($f in Get-ChildItem -Filter '*.cs' -File) {
+            $txt = Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8
+            foreach ($m in [regex]::Matches($txt, 'L10n\.[TF]\(\s*"([^"]+)"\s*[,)]')) {
+              $k = $m.Groups[1].Value
+              if (-not $defined.Contains($k)) {
+                $missing += "$($f.Name): missing key '$k'"
+              }
+            }
+          }
+          if ($missing.Count -gt 0) {
+            $missing | Select-Object -Unique | ForEach-Object { Write-Error $_ }
+            exit 1
+          }
+          Write-Host "L10n check passed ($($defined.Count) keys defined)."
+
+      - name: Build LucDock.exe with .NET Framework csc.exe (C# 5 /warnaserror)
+        shell: powershell
+        run: |
+          .\build.ps1 -OutFile LucDock.exe
+          if (-not (Test-Path -LiteralPath 'LucDock.exe')) {
+            throw 'LucDock.exe was not generated.'
+          }
+          $fi = Get-Item -LiteralPath 'LucDock.exe'
+          Write-Host "Built LucDock.exe ($($fi.Length) bytes)"
+
+      - name: Verify LucDock.csproj builds cleanly
+        shell: powershell
+        run: |
+          dotnet build LucDock.csproj -c Release --nologo
+          Write-Host "LucDock.csproj build succeeded."
+
+      - name: Run C# Unit Regression Suite (UnitSmoke.cs)
+        shell: powershell
+        run: |
+          $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          $wpf = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF'
+          & $csc /nologo /target:exe /platform:x64 /warn:4 /warnaserror /out:tests\UnitSmoke.exe /r:LucDock.exe "/r:$wpf\PresentationCore.dll" "/r:$wpf\WindowsBase.dll" tests\UnitSmoke.cs
+          if ($LASTEXITCODE -ne 0) { throw "UnitSmoke compilation failed ($LASTEXITCODE)" }
+          & .\tests\UnitSmoke.exe (Resolve-Path 'LucDock.exe').Path
+          if ($LASTEXITCODE -ne 0) { throw "UnitSmoke tests failed ($LASTEXITCODE)" }
+
+      - name: Run PowerShell Script Regression Suite
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\ScriptRegression.ps1
+          if ($LASTEXITCODE -ne 0) { throw "ScriptRegression failed ($LASTEXITCODE)" }
