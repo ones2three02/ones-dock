@@ -105,6 +105,10 @@ public static class MockCrashDock {
 
     try {
         $p3 = Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $repoRoot "ApplyPatch.ps1"), "-PatchZip", $t3Zip, "-TargetDir", $t3Target, "-Silent") -PassThru -Wait -WindowStyle Hidden
+        if ($p3.ExitCode -ne 0 -and (Test-Path -LiteralPath (Join-Path $t3Target "patch_last.log"))) {
+            Write-Host "--- t3 patch_last.log ---" -ForegroundColor Yellow
+            Get-Content -LiteralPath (Join-Path $t3Target "patch_last.log") -Encoding UTF8 | ForEach-Object { Write-Host $_ }
+        }
         Assert-True ($p3.ExitCode -eq 0) "ApplyPatch passes windowless LucDock.exe when --ready-event is signaled (exit=$($p3.ExitCode))"
         $actualNewHash = (Get-FileHash -LiteralPath (Join-Path $t3Target "LucDock.exe") -Algorithm SHA256).Hash
         Assert-True ($actualNewHash -eq $expectedNewHash) "Patched LucDock.exe matches incoming new build SHA-256"
@@ -128,6 +132,10 @@ public static class MockCrashDock {
 
     try {
         $p4 = Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $repoRoot "ApplyPatch.ps1"), "-PatchZip", $t4Zip, "-TargetDir", $t4Target, "-Silent") -PassThru -Wait -WindowStyle Hidden
+        if ($p4.ExitCode -ne 2 -and (Test-Path -LiteralPath (Join-Path $t4Target "patch_last.log"))) {
+            Write-Host "--- t4 patch_last.log ---" -ForegroundColor Yellow
+            Get-Content -LiteralPath (Join-Path $t4Target "patch_last.log") -Encoding UTF8 | ForEach-Object { Write-Host $_ }
+        }
         Assert-True ($p4.ExitCode -eq 2) "ApplyPatch rolls back crashing build and returns exit code 2 (actual=$($p4.ExitCode))"
         $restoredHash = (Get-FileHash -LiteralPath (Join-Path $t4Target "LucDock.exe") -Algorithm SHA256).Hash
         Assert-True ($restoredHash -eq $expectedOldHash) "Rollback restored exact previous LucDock.exe"

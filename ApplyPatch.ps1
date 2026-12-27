@@ -545,7 +545,7 @@ try {
     $healthyProc = $null
     $readySignaled = $false
     try {
-        $readyEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $readyEventName)
+        $readyEvent = [System.Threading.EventWaitHandle]::new($false, [System.Threading.EventResetMode]::ManualReset, $readyEventName)
         if (Test-Path -LiteralPath $exePath) {
             $startedProc = Start-Process -FilePath $exePath -ArgumentList ("--ready-event=" + $readyEventName) -WorkingDirectory $baseDir -PassThru
             Add-PatchLog ("Launched patched LucDock directly (PID=" + $startedProc.Id + ", ReadyEvent=" + $readyEventName + ").")
