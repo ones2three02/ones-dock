@@ -192,7 +192,38 @@ function Copy-FileWithRetry([string]$src, [string]$dst, [int]$maxRetries = 10) {
     }
 }
 
-$baseDir = Resolve-InstalledLucDockDir $scriptDir
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class PatchPathUtil {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetLongPathName(string shortPath, StringBuilder longPath, uint bufferLength);
+    public static string ToLongPath(string path) {
+        if (string.IsNullOrWhiteSpace(path)) return path;
+        try {
+            string full = System.IO.Path.GetFullPath(path);
+            var sb = new StringBuilder(1024);
+            uint len = GetLongPathName(full, sb, (uint)sb.Capacity);
+            if (len > 0 && len < sb.Capacity) return sb.ToString();
+            if (len >= sb.Capacity) {
+                sb = new StringBuilder((int)len + 2);
+                len = GetLongPathName(full, sb, (uint)sb.Capacity);
+                if (len > 0 && len < sb.Capacity) return sb.ToString();
+            }
+            return full;
+        } catch { return path; }
+    }
+}
+"@ -ErrorAction SilentlyContinue
+
+function Resolve-LongPath([string]$p) {
+    if ([string]::IsNullOrWhiteSpace($p)) { return $p }
+    return ([PatchPathUtil]::ToLongPath($p)).TrimEnd('\', '/')
+}
+
+$scriptDir = Resolve-LongPath $scriptDir
+$baseDir = Resolve-LongPath (Resolve-InstalledLucDockDir $scriptDir)
 Add-PatchLog ("ScriptDir=" + $scriptDir)
 Add-PatchLog ("TargetBaseDir=" + $baseDir)
 
@@ -269,12 +300,13 @@ try {
         }
         Add-PatchLog ("Safely extracting patch zip: " + $PatchZip)
         Expand-ZipSafely $PatchZip $stageDir
-        $srcRoot = $stageDir
-        $topItems = @(Get-ChildItem -LiteralPath $stageDir)
+        $srcRoot = Resolve-LongPath $stageDir
+        $topItems = @(Get-ChildItem -LiteralPath $srcRoot)
         if ($topItems.Count -eq 1 -and $topItems[0].PSIsContainer) {
-            $srcRoot = $topItems[0].FullName
+            $srcRoot = Resolve-LongPath $topItems[0].FullName
         }
     }
+    $srcRoot = Resolve-LongPath $srcRoot
 
     # Optional manifest SHA-256 & product identity verification
     $manifestPath = Join-Path $srcRoot "patch_manifest.json"
@@ -373,7 +405,8 @@ try {
     # Pre-build validated update plan BEFORE stopping processes or modifying disk
     $plannedOps = New-Object System.Collections.ArrayList
     foreach ($item in Get-ChildItem -LiteralPath $srcRoot -Recurse -File) {
-        $rel = $item.FullName.Substring($srcRoot.Length).TrimStart('\', '/')
+        $itemLong = Resolve-LongPath $item.FullName
+        $rel = $itemLong.Substring($srcRoot.Length).TrimStart('\', '/')
         $firstSeg = ($rel -split '[\\/]' | Select-Object -First 1).ToLowerInvariant()
         $fileNameLow = $item.Name.ToLowerInvariant()
 
